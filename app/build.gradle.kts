@@ -26,11 +26,18 @@ android {
   // and updating Android apps in AI Studio.
   signingConfigs {
     create("release") {
-      val keystorePath = System.getenv("KEYSTORE_PATH") ?: "${rootDir}/my-upload-key.jks"
+      // Cryndal release key (CI) with AI Studio env fallback.
+      val keystorePath = System.getenv("CRYNDAL_KEYSTORE_PATH")
+        ?: System.getenv("KEYSTORE_PATH")
+        ?: "${rootDir}/cryndal-release.jks"
       storeFile = file(keystorePath)
-      storePassword = System.getenv("STORE_PASSWORD")
-      keyAlias = "upload"
-      keyPassword = System.getenv("KEY_PASSWORD")
+      storePassword = System.getenv("CRYNDAL_KEYSTORE_PASSWORD")
+        ?: System.getenv("STORE_PASSWORD")
+      keyAlias = System.getenv("CRYNDAL_KEY_ALIAS")
+        ?: System.getenv("KEY_ALIAS")
+        ?: "cryndal"
+      keyPassword = System.getenv("CRYNDAL_KEY_PASSWORD")
+        ?: System.getenv("KEY_PASSWORD")
     }
     create("debugConfig") {
       storeFile = file("${rootDir}/debug.keystore")

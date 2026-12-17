@@ -10,7 +10,7 @@ permissions:
 
 jobs:
   build:
-    name: Build debug APK
+    name: Build experimental release APK
     runs-on: ubuntu-latest
     steps:
       - name: Checkout
@@ -30,31 +30,39 @@ jobs:
           yes | "$SDKM" --licenses >/dev/null 2>&1 || true
           "$SDKM" "platform-tools" "platforms;android-36" "build-tools;36.0.0"
 
-      - name: Create debug keystore
+      - name: Write signing key
+        env:
+          CRYNDAL_KEYSTORE_BASE64: ${{ secrets.CRYNDAL_KEYSTORE_BASE64 }}
         run: |
-          keytool -genkeypair -v \
-            -keystore debug.keystore \
-            -storepass android \
-            -alias androiddebugkey \
-            -keypass android \
-            -keyalg RSA -keysize 2048 -validity 10000 \
-            -dname "CN=Android Debug,O=Android,C=US"
+          if [ -z "$CRYNDAL_KEYSTORE_BASE64" ]; then
+            echo "::error::CRYNDAL_KEYSTORE_BASE64 secret is missing"
+            exit 1
+          fi
+          echo "$CRYNDAL_KEYSTORE_BASE64" | base64 -d > "$RUNNER_TEMP/cryndal-release.jks"
+          ls -l "$RUNNER_TEMP/cryndal-release.jks"
 
       - name: Make gradlew executable
         run: chmod +x ./gradlew
 
-      - name: Build debug APK
-        run: ./gradlew assembleDebug --no-daemon --stacktrace
+      - name: Build release APK
+        env:
+          CRYNDAL_KEYSTORE_PATH: ${{ runner.temp }}/cryndal-release.jks
+          CRYNDAL_KEYSTORE_PASSWORD: ${{ secrets.CRYNDAL_KEYSTORE_PASSWORD }}
+          CRYNDAL_KEY_ALIAS: ${{ secrets.CRYNDAL_KEY_ALIAS }}
+          CRYNDAL_KEY_PASSWORD: ${{ secrets.CRYNDAL_KEY_PASSWORD }}
+        run: ./gradlew assembleRelease --no-daemon --stacktrace
 
       - name: Package and verify APK
         run: |
           mkdir -p out
           VERSION=$(grep -m1 'versionName' app/build.gradle.kts | sed 's/.*"\(.*\)".*/\1/')
-          APK="out/CryndalChat-${VERSION}-debug.apk"
-          cp app/build/outputs/apk/debug/app-debug.apk "$APK"
+          APK="out/CryndalChat-${VERSION}-experimental.apk"
+          cp app/build/outputs/apk/release/app-release.apk "$APK"
           BT=$(ls -d "${ANDROID_HOME:-/usr/local/lib/android/sdk}"/build-tools/* | sort -V | tail -n1)
           echo "== package info =="
           "$BT/aapt2" dump badging "$APK" | grep -E "^package:|^sdkVersion|^targetSdkVersion|^application-label:"
+          echo "== signature =="
+          "$BT/apksigner" verify --print-certs -v "$APK" | grep -E "Verified using|Signer #1 certificate (DN|SHA-256)"
           echo "== size and sha256 =="
           ls -l "$APK"
           sha256sum "$APK" | tee out/SHA256SUMS.txt
@@ -62,7 +70,7 @@ jobs:
       - name: Upload APK
         uses: actions/upload-artifact@v4
         with:
-          name: CryndalChat-debug-apk
+          name: CryndalChat-experimental-release-apk
           path: |
             out/*.apk
             out/SHA256SUMS.txt
