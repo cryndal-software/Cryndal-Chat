@@ -7,7 +7,7 @@ import androidx.room.RoomDatabase
 
 @Database(
     entities = [PeerEntity::class, MessageEntity::class, CallLogEntity::class],
-    version = 3,
+    version = 4,
     exportSchema = false
 )
 abstract class CryndalDatabase : RoomDatabase() {

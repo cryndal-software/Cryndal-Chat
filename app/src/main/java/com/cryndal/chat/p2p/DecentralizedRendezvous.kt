@@ -1,6 +1,7 @@
 package com.cryndal.chat.p2p
 
 import android.util.Base64
+import android.util.Log
 import com.cryndal.chat.crypto.CryndalCrypto
 import com.cryndal.chat.crypto.PhoneDirectoryCrypto
 import com.cryndal.chat.crypto.Secp256k1Schnorr
@@ -36,6 +37,9 @@ data class RendezvousSignal(
     val kind: String, // "BEACON", "PUNCH_REQ", "E2EE_TEXT"
     val senderNodeId: String,
     val senderName: String,
+    val senderBio: String = "",
+    val senderAvatarB64: String = "",
+    val senderPhone: String = "",
     val senderIdentityPubB64: String,
     val senderRelayPubHex: String,
     val publicIp: String,
@@ -48,7 +52,7 @@ data class RendezvousSignal(
 )
 
 /**
- * Serverless cross-city rendezvous, phone-number zero-knowledge directory, & signaling layer
+ * Serverless cross-city rendezvous, phone-number zero-knowledge directory, & stored offline relay
  * using open public Nostr WebSocket relays.
  */
 class DecentralizedRendezvous(
@@ -56,13 +60,52 @@ class DecentralizedRendezvous(
     private val onSignalReceived: suspend (RendezvousSignal) -> Unit
 ) {
     companion object {
-        private const val EVENT_KIND_SIGNAL = 24242
-        private const val EVENT_KIND_REPLACEABLE = 30078
+        private const val TAG = "CryndalRendezvous"
+        private const val EVENT_KIND_STORED_MSG = 4242     // Stored by relays for offline pickup
+        private const val EVENT_KIND_SIGNAL = 24242        // Ephemeral fast punch signaling
+        private const val EVENT_KIND_REPLACEABLE = 30078   // NIP-78 directory card & beacon
         private val PUBLIC_RELAYS = listOf(
             "wss://relay.damus.io",
             "wss://nos.lol",
-            "wss://relay.primal.net"
+            "wss://relay.primal.net",
+            "wss://relay.nostr.band"
         )
+
+        /**
+         * NIP-01 canonical JSON serialization without org.json's `/` -> `\/` escaping bug.
+         */
+        fun escapeNip01Json(str: String): String {
+            val sb = StringBuilder(str.length + 16)
+            sb.append('"')
+            for (c in str) {
+                when (c) {
+                    '"' -> sb.append("\\\"")
+                    '\\' -> sb.append("\\\\")
+                    '\b' -> sb.append("\\b")
+                    '\u000C' -> sb.append("\\f")
+                    '\n' -> sb.append("\\n")
+                    '\r' -> sb.append("\\r")
+                    '\t' -> sb.append("\\t")
+                    else -> {
+                        if (c < ' ') {
+                            sb.append("\\u%04x".format(c.code))
+                        } else {
+                            sb.append(c)
+                        }
+                    }
+                }
+            }
+            sb.append('"')
+            return sb.toString()
+        }
+
+        fun serializeTagsNip01(tags: List<List<String>>): String {
+            return tags.joinToString(prefix = "[", postfix = "]", separator = ",") { tag ->
+                tag.joinToString(prefix = "[", postfix = "]", separator = ",") { item ->
+                    escapeNip01Json(item)
+                }
+            }
+        }
     }
 
     private val client = OkHttpClient.Builder()
@@ -82,6 +125,12 @@ class DecentralizedRendezvous(
     private var localNodeId: String = ""
     private var localDisplayName: String = ""
     private var localPhoneNumber: String = ""
+    private var localBio: String = ""
+    private var localAvatarB64: String = ""
+    private var lastPublicIp: String = ""
+    private var lastPublicUdpPort: Int = 0
+    private var lastLocalIp: String = ""
+    private var lastLocalTcpPort: Int = 0
     private var maintainJob: Job? = null
 
     private val _connectedRelayCount = MutableStateFlow(0)
@@ -91,6 +140,8 @@ class DecentralizedRendezvous(
         nodeId: String,
         displayName: String,
         phoneNumber: String,
+        bio: String,
+        avatarB64: String,
         identityPrivB64: String,
         identityPubB64: String
     ) {
@@ -98,6 +149,8 @@ class DecentralizedRendezvous(
         localNodeId = nodeId
         localDisplayName = displayName
         localPhoneNumber = phoneNumber
+        localBio = bio
+        localAvatarB64 = avatarB64
         localIdentityPubB64 = identityPubB64
         localIdentityPriv = CryndalCrypto.decodePrivateKey(identityPrivB64)
 
@@ -114,16 +167,28 @@ class DecentralizedRendezvous(
                         connectRelay(url)
                     }
                 }
-                delay(20_000)
+                delay(18_000)
             }
         }
+    }
+
+    fun updateNetworkSnapshot(
+        publicIp: String,
+        publicUdpPort: Int,
+        localIp: String,
+        localTcpPort: Int
+    ) {
+        lastPublicIp = publicIp
+        lastPublicUdpPort = publicUdpPort
+        lastLocalIp = localIp
+        lastLocalTcpPort = localTcpPort
     }
 
     fun getRelayPubHex(): String = relayPubHex
 
     /**
      * Publishes an encrypted Node Card keyed by the user's normalized phone number hash
-     * so friends in other cities can look them up by phone number without any central server.
+     * so friends anywhere can look them up by phone number without any central server.
      */
     fun publishPhoneDirectoryCard(
         phoneNumber: String,
@@ -136,6 +201,8 @@ class DecentralizedRendezvous(
         val sec = relaySecret32 ?: return false
         if (localIdentityPubB64.isBlank()) return false
 
+        updateNetworkSnapshot(publicIp, publicUdpPort, localIp, localTcpPort)
+
         val normalized = PhoneDirectoryCrypto.normalizePhoneNumber(phoneNumber)
         val lookupTag = PhoneDirectoryCrypto.computeLookupTag(normalized)
         val dirKey = PhoneDirectoryCrypto.deriveDirectoryKey(normalized)
@@ -143,6 +210,8 @@ class DecentralizedRendezvous(
         val cardJson = JSONObject().apply {
             put("id", localNodeId)
             put("name", localDisplayName)
+            put("bio", localBio)
+            if (localAvatarB64.isNotEmpty()) put("ava", localAvatarB64)
             put("phone", normalized)
             put("pub", localIdentityPubB64)
             put("rPub", relayPubHex)
@@ -154,12 +223,12 @@ class DecentralizedRendezvous(
         }.toString().toByteArray(Charsets.UTF_8)
 
         val sealed = CryndalCrypto.encryptGcm(dirKey, cardJson, lookupTag.toByteArray())
-        val contentB64 = Base64.encodeToString(sealed, Base64.NO_WRAP)
+        val contentB64 = Base64.encodeToString(sealed, Base64.URL_SAFE or Base64.NO_WRAP or Base64.NO_PADDING)
 
-        val tags = JSONArray().apply {
-            put(JSONArray().put("t").put(lookupTag))
-            put(JSONArray().put("d").put(lookupTag))
-        }
+        val tags = listOf(
+            listOf("d", lookupTag),
+            listOf("t", lookupTag)
+        )
 
         return broadcastSignedEvent(
             kind = EVENT_KIND_REPLACEABLE,
@@ -171,6 +240,16 @@ class DecentralizedRendezvous(
 
     suspend fun lookupPeerByPhoneNumber(rawPhone: String): CryndalInviteToken.ParsedInvite? {
         if (!PhoneDirectoryCrypto.isValidPhoneNumber(rawPhone)) return null
+
+        // If relay sockets haven't finished opening yet, wait briefly
+        var waitedMs = 0L
+        while (sockets.isEmpty() && waitedMs < 3500L) {
+            PUBLIC_RELAYS.forEach { url ->
+                if (!sockets.containsKey(url)) connectRelay(url)
+            }
+            delay(250)
+            waitedMs += 250
+        }
         if (sockets.isEmpty()) return null
 
         val normalized = PhoneDirectoryCrypto.normalizePhoneNumber(rawPhone)
@@ -179,15 +258,26 @@ class DecentralizedRendezvous(
         val deferred = CompletableDeferred<CryndalInviteToken.ParsedInvite?>()
         pendingDirectoryLookups[subId] = normalized to deferred
 
-        val filter = JSONObject().apply {
+        val filterByD = JSONObject().apply {
+            put("kinds", JSONArray().put(EVENT_KIND_REPLACEABLE))
+            put("#d", JSONArray().put(lookupTag))
+            put("limit", 5)
+        }
+        val filterByT = JSONObject().apply {
             put("kinds", JSONArray().put(EVENT_KIND_REPLACEABLE))
             put("#t", JSONArray().put(lookupTag))
             put("limit", 5)
         }
-        val reqFrame = JSONArray().put("REQ").put(subId).put(filter).toString()
+        val reqFrame = JSONArray()
+            .put("REQ")
+            .put(subId)
+            .put(filterByD)
+            .put(filterByT)
+            .toString()
+
         sockets.values.forEach { it.send(reqFrame) }
 
-        val result = withTimeoutOrNull(4500L) { deferred.await() }
+        val result = withTimeoutOrNull(5000L) { deferred.await() }
         pendingDirectoryLookups.remove(subId)
         val closeFrame = JSONArray().put("CLOSE").put(subId).toString()
         sockets.values.forEach { it.send(closeFrame) }
@@ -244,14 +334,14 @@ class DecentralizedRendezvous(
     ): Boolean {
         if (sockets.isEmpty()) return false
         return sendSealedEvent(
-            kind = EVENT_KIND_SIGNAL,
+            kind = EVENT_KIND_STORED_MSG,
             peerRelayPubHex = peerRelayPubHex,
             peerIdentityPubB64 = peerIdentityPubB64,
             signalType = "E2EE_TEXT",
-            publicIp = "",
-            publicUdpPort = 0,
-            localIp = "",
-            localTcpPort = 0,
+            publicIp = lastPublicIp,
+            publicUdpPort = lastPublicUdpPort,
+            localIp = lastLocalIp,
+            localTcpPort = lastLocalTcpPort,
             messageId = messageId,
             text = text,
             timestamp = timestamp
@@ -282,6 +372,9 @@ class DecentralizedRendezvous(
             put("k", signalType)
             put("id", localNodeId)
             put("name", localDisplayName)
+            if (localBio.isNotEmpty()) put("bio", localBio)
+            if (localAvatarB64.isNotEmpty()) put("ava", localAvatarB64)
+            if (localPhoneNumber.isNotEmpty()) put("phone", localPhoneNumber)
             put("idPub", localIdentityPubB64)
             put("rPub", relayPubHex)
             put("pubIp", publicIp)
@@ -294,15 +387,13 @@ class DecentralizedRendezvous(
         }.toString().toByteArray(Charsets.UTF_8)
 
         val sealedBytes = CryndalCrypto.encryptGcm(sharedKey, innerJson, "cryndal_relay".toByteArray())
-        val contentB64 = Base64.encodeToString(sealedBytes, Base64.NO_WRAP)
+        val contentB64 = Base64.encodeToString(sealedBytes, Base64.URL_SAFE or Base64.NO_WRAP or Base64.NO_PADDING)
 
-        val tags = JSONArray().apply {
-            put(JSONArray().put("p").put(peerRelayPubHex))
-            put(JSONArray().put("t").put("cryndal-p2p"))
-            put(JSONArray().put("ecdh").put(localIdentityPubB64))
-            if (extraTagD != null) {
-                put(JSONArray().put("d").put(extraTagD))
-            }
+        val tags = buildList {
+            add(listOf("p", peerRelayPubHex))
+            add(listOf("t", "cryndal-p2p"))
+            add(listOf("ecdh", localIdentityPubB64))
+            if (extraTagD != null) add(listOf("d", extraTagD))
         }
 
         return broadcastSignedEvent(kind = kind, tags = tags, content = contentB64, sec = sec)
@@ -310,35 +401,24 @@ class DecentralizedRendezvous(
 
     private fun broadcastSignedEvent(
         kind: Int,
-        tags: JSONArray,
+        tags: List<List<String>>,
         content: String,
         sec: ByteArray
     ): Boolean {
         val createdAt = System.currentTimeMillis() / 1000L
-        val serializedForId = JSONArray().apply {
-            put(0)
-            put(relayPubHex)
-            put(createdAt)
-            put(kind)
-            put(tags)
-            put(content)
-        }.toString()
+        val pubEscaped = escapeNip01Json(relayPubHex)
+        val tagsJson = serializeTagsNip01(tags)
+        val contentEscaped = escapeNip01Json(content)
+
+        // Exact NIP-01 canonical commitment: [0,<pubkey>,<created_at>,<kind>,<tags>,<content>]
+        val serializedForId = "[0,$pubEscaped,$createdAt,$kind,$tagsJson,$contentEscaped]"
 
         val idBytes = MessageDigest.getInstance("SHA-256").digest(serializedForId.toByteArray(Charsets.UTF_8))
         val idHex = Secp256k1Schnorr.toHex(idBytes)
         val sigBytes = Secp256k1Schnorr.sign(sec, idBytes)
         val sigHex = Secp256k1Schnorr.toHex(sigBytes)
 
-        val eventObj = JSONObject().apply {
-            put("id", idHex)
-            put("pubkey", relayPubHex)
-            put("created_at", createdAt)
-            put("kind", kind)
-            put("tags", tags)
-            put("content", content)
-            put("sig", sigHex)
-        }
-        val frame = JSONArray().put("EVENT").put(eventObj).toString()
+        val frame = """["EVENT",{"id":"$idHex","pubkey":$pubEscaped,"created_at":$createdAt,"kind":$kind,"tags":$tagsJson,"content":$contentEscaped,"sig":"$sigHex"}]"""
 
         var sent = false
         sockets.values.forEach { ws ->
@@ -354,6 +434,17 @@ class DecentralizedRendezvous(
                 sockets[url] = webSocket
                 _connectedRelayCount.value = sockets.size
                 subscribeForMe(webSocket)
+                if (PhoneDirectoryCrypto.isValidPhoneNumber(localPhoneNumber)) {
+                    scope.launch(Dispatchers.IO) {
+                        publishPhoneDirectoryCard(
+                            phoneNumber = localPhoneNumber,
+                            publicIp = lastPublicIp,
+                            publicUdpPort = lastPublicUdpPort,
+                            localIp = lastLocalIp,
+                            localTcpPort = lastLocalTcpPort
+                        )
+                    }
+                }
             }
 
             override fun onMessage(webSocket: WebSocket, text: String) {
@@ -376,11 +467,18 @@ class DecentralizedRendezvous(
 
     private fun subscribeForMe(ws: WebSocket) {
         if (relayPubHex.length != 64) return
-        val since = (System.currentTimeMillis() / 1000L) - 3600L
+        // Look back 7 days so offline messages sent earlier are picked up immediately
+        val sinceStored = (System.currentTimeMillis() / 1000L) - (7L * 24L * 3600L)
         val filter = JSONObject().apply {
-            put("kinds", JSONArray().put(EVENT_KIND_SIGNAL).put(EVENT_KIND_REPLACEABLE))
+            put(
+                "kinds",
+                JSONArray()
+                    .put(EVENT_KIND_STORED_MSG)
+                    .put(EVENT_KIND_SIGNAL)
+                    .put(EVENT_KIND_REPLACEABLE)
+            )
             put("#p", JSONArray().put(relayPubHex))
-            put("since", since)
+            put("since", sinceStored)
         }
         val reqMsg = JSONArray().put("REQ").put("cryndal-sub").put(filter).toString()
         ws.send(reqMsg)
@@ -388,7 +486,15 @@ class DecentralizedRendezvous(
 
     private suspend fun handleRelayFrame(raw: String) {
         val arr = runCatching { JSONArray(raw) }.getOrNull() ?: return
-        if (arr.length() < 3 || arr.optString(0) != "EVENT") return
+        val frameType = arr.optString(0)
+        if (frameType == "OK") {
+            val accepted = arr.optBoolean(2, true)
+            if (!accepted) {
+                Log.w(TAG, "Relay rejected event ${arr.optString(1)}: ${arr.optString(3)}")
+            }
+            return
+        }
+        if (arr.length() < 3 || frameType != "EVENT") return
         val subId = arr.optString(1)
         val ev = arr.optJSONObject(2) ?: return
 
@@ -398,7 +504,7 @@ class DecentralizedRendezvous(
             val (targetPhone, deferred) = dirPending
             val lookupTag = PhoneDirectoryCrypto.computeLookupTag(targetPhone)
             val dirKey = PhoneDirectoryCrypto.deriveDirectoryKey(targetPhone)
-            val encrypted = runCatching { Base64.decode(ev.optString("content"), Base64.NO_WRAP) }.getOrNull()
+            val encrypted = decodeFlexibleBase64(ev.optString("content"))
             if (encrypted != null) {
                 val plain = runCatching {
                     CryndalCrypto.decryptGcm(dirKey, encrypted, lookupTag.toByteArray())
@@ -406,18 +512,21 @@ class DecentralizedRendezvous(
                 if (plain != null) {
                     val card = runCatching { JSONObject(String(plain, Charsets.UTF_8)) }.getOrNull()
                     if (card != null) {
-                        deferred.complete(
-                            CryndalInviteToken.ParsedInvite(
-                                nodeId = card.optString("id").takeIf { it.isNotEmpty() },
-                                displayName = card.optString("name").takeIf { it.isNotEmpty() },
-                                host = card.optString("host"),
-                                port = card.optInt("port", 0),
-                                publicIp = card.optString("pubIp").takeIf { it.isNotEmpty() },
-                                publicUdpPort = card.optInt("pubPort", 0),
-                                identityPubKeyB64 = card.optString("pub").takeIf { it.isNotEmpty() },
-                                relayPubHex = card.optString("rPub").takeIf { it.isNotEmpty() }
-                            )
+                        val invite = CryndalInviteToken.ParsedInvite(
+                            nodeId = card.optString("id").takeIf { it.isNotEmpty() },
+                            displayName = card.optString("name").takeIf { it.isNotEmpty() },
+                            host = card.optString("host"),
+                            port = card.optInt("port", 0),
+                            publicIp = card.optString("pubIp").takeIf { it.isNotEmpty() },
+                            publicUdpPort = card.optInt("pubPort", 0),
+                            identityPubKeyB64 = card.optString("pub").takeIf { it.isNotEmpty() },
+                            relayPubHex = card.optString("rPub").takeIf { it.isNotEmpty() },
+                            bio = card.optString("bio", ""),
+                            avatarB64 = card.optString("ava", "")
                         )
+                        if (invite.nodeId != null && invite.identityPubKeyB64 != null) {
+                            deferred.complete(invite)
+                        }
                     }
                 }
             }
@@ -426,7 +535,7 @@ class DecentralizedRendezvous(
 
         val idHex = ev.optString("id")
         if (idHex.isEmpty() || !seenEventIds.add(idHex)) return
-        if (seenEventIds.size > 500) seenEventIds.clear()
+        if (seenEventIds.size > 1000) seenEventIds.clear()
 
         val senderRelayPub = ev.optString("pubkey")
         if (senderRelayPub == relayPubHex) return
@@ -445,7 +554,7 @@ class DecentralizedRendezvous(
         val peerPubB64 = senderEcdhPub ?: return
         val sharedKey = derivePairwiseRelayKey(priv, peerPubB64) ?: return
 
-        val encrypted = runCatching { Base64.decode(contentB64, Base64.NO_WRAP) }.getOrNull() ?: return
+        val encrypted = decodeFlexibleBase64(contentB64) ?: return
         val plain = runCatching {
             CryndalCrypto.decryptGcm(sharedKey, encrypted, "cryndal_relay".toByteArray())
         }.getOrNull() ?: return
@@ -455,6 +564,9 @@ class DecentralizedRendezvous(
             kind = obj.optString("k"),
             senderNodeId = obj.optString("id"),
             senderName = obj.optString("name"),
+            senderBio = obj.optString("bio"),
+            senderAvatarB64 = obj.optString("ava"),
+            senderPhone = obj.optString("phone"),
             senderIdentityPubB64 = obj.optString("idPub"),
             senderRelayPubHex = obj.optString("rPub", senderRelayPub),
             publicIp = obj.optString("pubIp"),
@@ -466,6 +578,15 @@ class DecentralizedRendezvous(
             timestamp = obj.optLong("ts", System.currentTimeMillis())
         )
         onSignalReceived(signal)
+    }
+
+    private fun decodeFlexibleBase64(raw: String): ByteArray? {
+        if (raw.isBlank()) return null
+        return runCatching {
+            Base64.decode(raw, Base64.URL_SAFE or Base64.NO_WRAP or Base64.NO_PADDING)
+        }.getOrNull() ?: runCatching {
+            Base64.decode(raw, Base64.NO_WRAP)
+        }.getOrNull()
     }
 
     private fun derivePairwiseRelayKey(myPriv: PrivateKey, peerPubB64: String): SecretKey? {

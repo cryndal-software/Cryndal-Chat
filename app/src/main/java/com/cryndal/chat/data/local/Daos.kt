@@ -44,8 +44,17 @@ interface MessageDao {
     @Query("SELECT * FROM messages WHERE fileId = :fileId LIMIT 1")
     suspend fun getMessageByFileId(fileId: String): MessageEntity?
 
+    @Query("SELECT * FROM messages WHERE peerId = :peerId AND isOutgoing = 1 AND type = 'TEXT' AND deliveryStatus != 'DELIVERED' ORDER BY timestamp ASC")
+    suspend fun getPendingMessagesForPeer(peerId: String): List<MessageEntity>
+
+    @Query("SELECT * FROM messages WHERE isOutgoing = 1 AND type = 'TEXT' AND deliveryStatus = 'QUEUED' ORDER BY timestamp ASC")
+    suspend fun getAllQueuedMessages(): List<MessageEntity>
+
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun upsertMessage(message: MessageEntity)
+
+    @Query("UPDATE messages SET deliveryStatus = :status WHERE id = :messageId")
+    suspend fun updateDeliveryStatus(messageId: String, status: String)
 
     @Query("UPDATE messages SET fileProgress = :progress, transferStatus = :status WHERE fileId = :fileId")
     suspend fun updateFileProgress(fileId: String, progress: Float, status: String)

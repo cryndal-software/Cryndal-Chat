@@ -11,16 +11,47 @@ import javax.crypto.spec.SecretKeySpec
  */
 object PhoneDirectoryCrypto {
 
-    fun normalizePhoneNumber(raw: String): String {
+    fun normalizePhoneNumber(raw: String, dialCode: String = ""): String {
         val trimmed = raw.trim()
-        val hasPlus = trimmed.startsWith("+")
-        val digits = trimmed.filter { it.isDigit() }
-        if (digits.isEmpty()) return ""
-        return if (hasPlus) "+$digits" else "+$digits"
+        if (trimmed.isEmpty()) return ""
+        if (trimmed.startsWith("+")) {
+            val digits = trimmed.filter { it.isDigit() }
+            if (digits.isEmpty()) return ""
+            // Strip redundant trunk '0' right after known country dial code (e.g. +880 017... -> +88017...)
+            val matched = InternationalCountryCodes.all
+                .sortedByDescending { it.dialCode.length }
+                .firstOrNull { ("+$digits").startsWith(it.dialCode) }
+            if (matched != null) {
+                val dialDigits = matched.dialCode.removePrefix("+")
+                var national = digits.removePrefix(dialDigits)
+                if (national.startsWith("0") && national.length > 6) {
+                    national = national.dropWhile { it == '0' }
+                }
+                return "+$dialDigits$national"
+            }
+            return "+$digits"
+        }
+
+        val localDigits = trimmed.filter { it.isDigit() }
+        if (localDigits.isEmpty()) return ""
+        val cleanDial = dialCode.filter { it.isDigit() }
+        return if (cleanDial.isNotEmpty()) {
+            val national = if (localDigits.startsWith("0") && localDigits.length > 6) {
+                localDigits.dropWhile { it == '0' }
+            } else if (localDigits.startsWith(cleanDial) && localDigits.length > cleanDial.length + 6) {
+                localDigits.removePrefix(cleanDial)
+            } else {
+                localDigits
+            }
+            "+$cleanDial$national"
+        } else {
+            "+$localDigits"
+        }
     }
 
-    fun isValidPhoneNumber(raw: String): Boolean {
-        val digits = raw.filter { it.isDigit() }
+    fun isValidPhoneNumber(raw: String, dialCode: String = ""): Boolean {
+        val normalized = if (dialCode.isNotBlank()) normalizePhoneNumber(raw, dialCode) else raw
+        val digits = normalized.filter { it.isDigit() }
         return digits.length in 7..15
     }
 

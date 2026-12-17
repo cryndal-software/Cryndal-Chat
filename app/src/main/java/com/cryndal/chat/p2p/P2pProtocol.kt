@@ -19,6 +19,8 @@ object PacketType {
     const val PING: Byte = 11
     const val PONG: Byte = 12
     const val MESH_ENVELOPE: Byte = 13
+    const val MSG_ACK: Byte = 14
+    const val PROFILE_SYNC: Byte = 15
 }
 
 data class P2pFrame(

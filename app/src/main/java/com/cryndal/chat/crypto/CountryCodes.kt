@@ -1,4 +1,4 @@
-package com.example.crypto
+package com.cryndal.chat.crypto
 
 data class CountryDialCode(
     val iso: String,

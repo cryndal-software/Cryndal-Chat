@@ -1,4 +1,4 @@
-package com.example.service
+package com.cryndal.chat.service
 
 import android.app.Service
 import android.content.Context
@@ -7,7 +7,7 @@ import android.content.pm.ServiceInfo
 import android.os.Build
 import android.os.IBinder
 import androidx.core.content.ContextCompat
-import com.example.CryndalApp
+import com.cryndal.chat.CryndalApp
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job

@@ -40,8 +40,20 @@ class CryndalRepository(
     fun observePeer(peerId: String): Flow<PeerEntity?> = peerDao.observePeer(peerId)
     fun observeMessages(peerId: String): Flow<List<MessageEntity>> = messageDao.observeMessagesForPeer(peerId)
 
-    suspend fun initializeNode(displayName: String, phoneNumber: String) {
-        preferences.initializeProfile(displayName, phoneNumber)
+    suspend fun initializeNode(
+        displayName: String,
+        phoneNumber: String,
+        countryDialCode: String,
+        bio: String,
+        avatarB64: String
+    ) {
+        preferences.initializeProfile(
+            displayName = displayName,
+            phoneNumber = phoneNumber,
+            countryDialCode = countryDialCode,
+            bio = bio,
+            avatarB64 = avatarB64
+        )
     }
 
     suspend fun ensureKeysAndStartNode(identity: LocalNodeIdentity) {
@@ -49,11 +61,17 @@ class CryndalRepository(
         p2pManager.startNode(ensured)
     }
 
+    suspend fun updateProfile(displayName: String, bio: String, avatarB64: String) =
+        preferences.updateProfile(displayName, bio, avatarB64)
+
     suspend fun updateDisplayName(name: String) = preferences.updateDisplayName(name)
-    suspend fun updatePhoneNumber(phone: String) = preferences.updatePhoneNumber(phone)
+    suspend fun updatePhoneNumber(phone: String, countryDialCode: String) =
+        preferences.updatePhoneNumber(phone, countryDialCode)
     suspend fun setAutoDiscovery(enabled: Boolean) = preferences.setAutoDiscovery(enabled)
     suspend fun setWanRendezvous(enabled: Boolean) = preferences.setWanRendezvous(enabled)
     suspend fun setOfflineMesh(enabled: Boolean) = preferences.setOfflineMesh(enabled)
+    suspend fun setNotificationsEnabled(enabled: Boolean) = preferences.setNotificationsEnabled(enabled)
+    suspend fun setBackgroundServiceEnabled(enabled: Boolean) = preferences.setBackgroundServiceEnabled(enabled)
     suspend fun setThemeMode(mode: ThemeMode) = preferences.setThemeMode(mode)
     suspend fun rotateKeys() = preferences.rotateIdentityKeys()
 

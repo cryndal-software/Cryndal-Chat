@@ -27,6 +27,9 @@ data class LocalNodeIdentity(
     val nodeId: String,
     val displayName: String,
     val phoneNumber: String,
+    val countryDialCode: String,
+    val bio: String,
+    val avatarB64: String,
     val publicKeyB64: String,
     val privateKeyB64: String,
     val fingerprint: String,
@@ -35,6 +38,8 @@ data class LocalNodeIdentity(
     val autoDiscovery: Boolean,
     val wanRendezvousEnabled: Boolean,
     val offlineMeshEnabled: Boolean,
+    val notificationsEnabled: Boolean,
+    val backgroundServiceEnabled: Boolean,
     val themeMode: ThemeMode
 )
 
@@ -44,12 +49,17 @@ class NodePreferences(private val context: Context) {
         val NODE_ID = stringPreferencesKey("node_id")
         val DISPLAY_NAME = stringPreferencesKey("display_name")
         val PHONE_NUMBER = stringPreferencesKey("phone_number")
+        val COUNTRY_DIAL_CODE = stringPreferencesKey("country_dial_code")
+        val BIO = stringPreferencesKey("profile_bio")
+        val AVATAR_B64 = stringPreferencesKey("profile_avatar_b64")
         val PUBLIC_KEY = stringPreferencesKey("identity_pub_key")
         val PRIVATE_KEY = stringPreferencesKey("identity_priv_key")
         val INITIALIZED = booleanPreferencesKey("node_initialized")
         val AUTO_DISCOVERY = booleanPreferencesKey("auto_discovery")
         val WAN_RENDEZVOUS = booleanPreferencesKey("wan_rendezvous")
         val OFFLINE_MESH = booleanPreferencesKey("offline_mesh")
+        val NOTIFICATIONS = booleanPreferencesKey("notifications_enabled")
+        val BACKGROUND_SERVICE = booleanPreferencesKey("background_service_enabled")
         val THEME_MODE = stringPreferencesKey("theme_mode")
     }
 
@@ -68,6 +78,9 @@ class NodePreferences(private val context: Context) {
             nodeId = prefs[Keys.NODE_ID] ?: "",
             displayName = prefs[Keys.DISPLAY_NAME] ?: "",
             phoneNumber = prefs[Keys.PHONE_NUMBER] ?: "",
+            countryDialCode = prefs[Keys.COUNTRY_DIAL_CODE] ?: "+880",
+            bio = prefs[Keys.BIO] ?: "",
+            avatarB64 = prefs[Keys.AVATAR_B64] ?: "",
             publicKeyB64 = pub,
             privateKeyB64 = priv,
             fingerprint = if (pub.isNotEmpty()) CryndalCrypto.computeFingerprint(pub) else "",
@@ -76,6 +89,8 @@ class NodePreferences(private val context: Context) {
             autoDiscovery = prefs[Keys.AUTO_DISCOVERY] ?: true,
             wanRendezvousEnabled = prefs[Keys.WAN_RENDEZVOUS] ?: true,
             offlineMeshEnabled = prefs[Keys.OFFLINE_MESH] ?: true,
+            notificationsEnabled = prefs[Keys.NOTIFICATIONS] ?: true,
+            backgroundServiceEnabled = prefs[Keys.BACKGROUND_SERVICE] ?: true,
             themeMode = runCatching {
                 ThemeMode.valueOf(prefs[Keys.THEME_MODE] ?: ThemeMode.DARK.name)
             }.getOrDefault(ThemeMode.DARK)
@@ -100,12 +115,33 @@ class NodePreferences(private val context: Context) {
         return nodeIdentityFlow.first()
     }
 
-    suspend fun initializeProfile(displayName: String, phoneNumber: String) {
+    suspend fun initializeProfile(
+        displayName: String,
+        phoneNumber: String,
+        countryDialCode: String,
+        bio: String,
+        avatarB64: String
+    ) {
         ensureKeyPairAndNodeId()
         context.cryndalDataStore.edit { prefs ->
             prefs[Keys.DISPLAY_NAME] = displayName.trim()
             prefs[Keys.PHONE_NUMBER] = phoneNumber.trim()
+            prefs[Keys.COUNTRY_DIAL_CODE] = countryDialCode.trim().ifEmpty { "+880" }
+            prefs[Keys.BIO] = bio.trim()
+            prefs[Keys.AVATAR_B64] = avatarB64
             prefs[Keys.INITIALIZED] = true
+        }
+    }
+
+    suspend fun updateProfile(
+        displayName: String,
+        bio: String,
+        avatarB64: String
+    ) {
+        context.cryndalDataStore.edit { prefs ->
+            prefs[Keys.DISPLAY_NAME] = displayName.trim()
+            prefs[Keys.BIO] = bio.trim()
+            prefs[Keys.AVATAR_B64] = avatarB64
         }
     }
 
@@ -115,9 +151,10 @@ class NodePreferences(private val context: Context) {
         }
     }
 
-    suspend fun updatePhoneNumber(phoneNumber: String) {
+    suspend fun updatePhoneNumber(phoneNumber: String, countryDialCode: String) {
         context.cryndalDataStore.edit { prefs ->
             prefs[Keys.PHONE_NUMBER] = phoneNumber.trim()
+            prefs[Keys.COUNTRY_DIAL_CODE] = countryDialCode.trim().ifEmpty { "+880" }
         }
     }
 
@@ -136,6 +173,18 @@ class NodePreferences(private val context: Context) {
     suspend fun setOfflineMesh(enabled: Boolean) {
         context.cryndalDataStore.edit { prefs ->
             prefs[Keys.OFFLINE_MESH] = enabled
+        }
+    }
+
+    suspend fun setNotificationsEnabled(enabled: Boolean) {
+        context.cryndalDataStore.edit { prefs ->
+            prefs[Keys.NOTIFICATIONS] = enabled
+        }
+    }
+
+    suspend fun setBackgroundServiceEnabled(enabled: Boolean) {
+        context.cryndalDataStore.edit { prefs ->
+            prefs[Keys.BACKGROUND_SERVICE] = enabled
         }
     }
 

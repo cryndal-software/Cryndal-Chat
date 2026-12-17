@@ -1,5 +1,10 @@
 package com.cryndal.chat.ui.screens
 
+import android.net.Uri
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.PickVisualMediaRequest
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -21,7 +26,10 @@ import androidx.compose.material.icons.filled.CallMade
 import androidx.compose.material.icons.filled.CallReceived
 import androidx.compose.material.icons.filled.DeleteForever
 import androidx.compose.material.icons.filled.Edit
+import androidx.compose.material.icons.filled.ExpandLess
+import androidx.compose.material.icons.filled.ExpandMore
 import androidx.compose.material.icons.filled.Key
+import androidx.compose.material.icons.filled.Phone
 import androidx.compose.material.icons.filled.Security
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
@@ -47,14 +55,14 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.unit.dp
-import androidx.compose.foundation.text.KeyboardOptions
-import androidx.compose.material.icons.filled.Phone
-import androidx.compose.ui.text.input.KeyboardType
+import com.cryndal.chat.crypto.InternationalCountryCodes
 import com.cryndal.chat.data.local.CallLogEntity
 import com.cryndal.chat.data.local.LocalNodeIdentity
 import com.cryndal.chat.data.local.ThemeMode
 import com.cryndal.chat.p2p.NodeStatus
 import com.cryndal.chat.ui.components.CryptographicSigil
+import com.cryndal.chat.ui.components.PhoneNumberWithCountryField
+import com.cryndal.chat.ui.components.ProfileAvatarPicker
 import com.cryndal.chat.ui.components.formatRelativeTime
 
 @Composable
@@ -62,8 +70,11 @@ fun IdentityScreen(
     identity: LocalNodeIdentity,
     nodeStatus: NodeStatus,
     callLogs: List<CallLogEntity>,
-    onUpdateAlias: (String) -> Unit,
-    onUpdatePhone: (String) -> Unit,
+    onCompressAvatar: (Uri) -> String,
+    onSaveProfile: (displayName: String, bio: String, avatarB64: String) -> Unit,
+    onUpdatePhone: (phone: String, dialCode: String) -> Unit,
+    onSetNotifications: (Boolean) -> Unit,
+    onSetBackgroundService: (Boolean) -> Unit,
     onSetAutoDiscovery: (Boolean) -> Unit,
     onSetOfflineMesh: (Boolean) -> Unit,
     onSetWanRendezvous: (Boolean) -> Unit,
@@ -71,9 +82,21 @@ fun IdentityScreen(
     onRotateKeys: () -> Unit,
     onWipeAll: () -> Unit
 ) {
-    var showEditAlias by remember { mutableStateOf(false) }
+    var showEditProfile by remember { mutableStateOf(false) }
     var showEditPhone by remember { mutableStateOf(false) }
     var showWipeConfirm by remember { mutableStateOf(false) }
+    var showAdvanced by remember { mutableStateOf(false) }
+
+    val directPhotoPicker = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.PickVisualMedia()
+    ) { uri ->
+        if (uri != null) {
+            val encoded = onCompressAvatar(uri)
+            if (encoded.isNotEmpty()) {
+                onSaveProfile(identity.displayName, identity.bio, encoded)
+            }
+        }
+    }
 
     Box(
         modifier = Modifier.fillMaxSize(),
@@ -88,16 +111,17 @@ fun IdentityScreen(
         ) {
             item {
                 Text(
-                    text = "Node Identity & Security",
+                    text = "Profile & Settings",
                     style = MaterialTheme.typography.headlineMedium
                 )
                 Text(
-                    text = "Local cryptographic keys never leave this device",
+                    text = "Customize what friends see and how Cryndal runs",
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
             }
 
+            // Profile Card
             item {
                 Surface(
                     shape = RoundedCornerShape(22.dp),
@@ -114,26 +138,32 @@ fun IdentityScreen(
                             verticalAlignment = Alignment.CenterVertically,
                             horizontalArrangement = Arrangement.spacedBy(14.dp)
                         ) {
-                            CryptographicSigil(
-                                fingerprint = identity.fingerprint,
-                                modifier = Modifier.size(64.dp)
+                            ProfileAvatarPicker(
+                                name = identity.displayName,
+                                avatarB64 = identity.avatarB64,
+                                size = 70.dp,
+                                onPickPhoto = {
+                                    directPhotoPicker.launch(
+                                        PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)
+                                    )
+                                }
                             )
-                            Column(modifier = Modifier.weight(1f)) {
+                            Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
                                 Text(
                                     text = identity.displayName,
                                     style = MaterialTheme.typography.titleLarge
                                 )
                                 Text(
-                                    text = "Node ID: ${identity.nodeId}",
-                                    style = MaterialTheme.typography.labelSmall,
-                                    color = MaterialTheme.colorScheme.primary
+                                    text = identity.bio.ifBlank { "Tap edit to add a short bio" },
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
                                 )
                             }
                             IconButton(
-                                onClick = { showEditAlias = true },
+                                onClick = { showEditProfile = true },
                                 modifier = Modifier.testTag("edit_alias_button")
                             ) {
-                                Icon(Icons.Filled.Edit, contentDescription = "Edit alias")
+                                Icon(Icons.Filled.Edit, contentDescription = "Edit profile")
                             }
                         }
 
@@ -156,13 +186,13 @@ fun IdentityScreen(
                                 )
                                 Column(modifier = Modifier.weight(1f)) {
                                     Text(
-                                        text = "Zero-Knowledge Phone Directory Handle",
+                                        text = "Phone Number",
                                         style = MaterialTheme.typography.labelSmall,
                                         color = MaterialTheme.colorScheme.onSurfaceVariant
                                     )
                                     Text(
-                                        text = identity.phoneNumber.ifEmpty { "Not linked (Tap edit to register)" },
-                                        style = MaterialTheme.typography.labelMedium
+                                        text = identity.phoneNumber.ifEmpty { "Not linked (Tap edit to add)" },
+                                        style = MaterialTheme.typography.titleSmall
                                     )
                                 }
                                 IconButton(
@@ -173,48 +203,11 @@ fun IdentityScreen(
                                 }
                             }
                         }
-
-                        Surface(
-                            shape = RoundedCornerShape(14.dp),
-                            color = MaterialTheme.colorScheme.surfaceContainer
-                        ) {
-                            Column(
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .padding(12.dp),
-                                verticalArrangement = Arrangement.spacedBy(4.dp)
-                            ) {
-                                Text(
-                                    text = "ECDH P-256 Identity Fingerprint (SHA-256)",
-                                    style = MaterialTheme.typography.labelSmall,
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant
-                                )
-                                Text(
-                                    text = identity.fingerprint,
-                                    style = MaterialTheme.typography.labelMedium
-                                )
-                            }
-                        }
-
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.SpaceBetween
-                        ) {
-                            Text(
-                                text = "LAN :${nodeStatus.tcpPort} · WAN ${nodeStatus.publicIp.ifEmpty { "—" }}:${nodeStatus.publicUdpPort}",
-                                style = MaterialTheme.typography.labelSmall,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant
-                            )
-                            Text(
-                                text = "BT:${if (nodeStatus.bluetoothActive) "ON" else "OFF"} · WD:${if (nodeStatus.wifiDirectActive) "ON" else "OFF"} · Hops:${nodeStatus.meshRelayedCount}",
-                                style = MaterialTheme.typography.labelSmall,
-                                color = MaterialTheme.colorScheme.secondary
-                            )
-                        }
                     }
                 }
             }
 
+            // Simple Settings Toggles
             item {
                 Surface(
                     shape = RoundedCornerShape(20.dp),
@@ -227,68 +220,44 @@ fun IdentityScreen(
                             .padding(16.dp),
                         verticalArrangement = Arrangement.spacedBy(14.dp)
                     ) {
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.SpaceBetween
-                        ) {
-                            Column(modifier = Modifier.weight(1f)) {
-                                Text("Cross-City STUN & Decentralized Relay", style = MaterialTheme.typography.titleSmall)
-                                Text(
-                                    "Discover peers across cities via STUN NAT punch & sealed E2EE relay",
-                                    style = MaterialTheme.typography.bodySmall,
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant
-                                )
-                            }
-                            Switch(
-                                checked = identity.wanRendezvousEnabled,
-                                onCheckedChange = onSetWanRendezvous,
-                                modifier = Modifier.testTag("wan_rendezvous_switch")
-                            )
-                        }
-
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.SpaceBetween
-                        ) {
-                            Column(modifier = Modifier.weight(1f)) {
-                                Text("Bluetooth & Wi-Fi Direct Offline Mesh", style = MaterialTheme.typography.titleSmall)
-                                Text(
-                                    "Advertise, pair, and relay multi-hop E2EE messages without internet",
-                                    style = MaterialTheme.typography.bodySmall,
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant
-                                )
-                            }
-                            Switch(
-                                checked = identity.offlineMeshEnabled,
-                                onCheckedChange = onSetOfflineMesh,
-                                modifier = Modifier.testTag("offline_mesh_switch")
-                            )
-                        }
-
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.SpaceBetween
-                        ) {
-                            Column(modifier = Modifier.weight(1f)) {
-                                Text("Same Wi-Fi mDNS Discovery", style = MaterialTheme.typography.titleSmall)
-                                Text(
-                                    "Advertise & scan Cryndal nodes on Wi-Fi / Hotspot",
-                                    style = MaterialTheme.typography.bodySmall,
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant
-                                )
-                            }
-                            Switch(
-                                checked = identity.autoDiscovery,
-                                onCheckedChange = onSetAutoDiscovery,
-                                modifier = Modifier.testTag("auto_discovery_switch")
-                            )
-                        }
+                        SettingSwitchRow(
+                            title = "Message & Call Notifications",
+                            subtitle = "Show alerts when new messages or calls arrive",
+                            checked = identity.notificationsEnabled,
+                            onCheckedChange = onSetNotifications,
+                            tag = "notifications_switch"
+                        )
+                        SettingSwitchRow(
+                            title = "Keep Running in Background",
+                            subtitle = "Stay reachable so you don't miss messages or calls",
+                            checked = identity.backgroundServiceEnabled,
+                            onCheckedChange = onSetBackgroundService,
+                            tag = "background_service_switch"
+                        )
+                        SettingSwitchRow(
+                            title = "Internet Friend Lookup",
+                            subtitle = "Connect with friends in other cities & deliver offline messages",
+                            checked = identity.wanRendezvousEnabled,
+                            onCheckedChange = onSetWanRendezvous,
+                            tag = "wan_rendezvous_switch"
+                        )
+                        SettingSwitchRow(
+                            title = "Offline Bluetooth & Wi-Fi",
+                            subtitle = "Chat with nearby friends even with zero internet",
+                            checked = identity.offlineMeshEnabled,
+                            onCheckedChange = onSetOfflineMesh,
+                            tag = "offline_mesh_switch"
+                        )
+                        SettingSwitchRow(
+                            title = "Same Wi-Fi Auto Discovery",
+                            subtitle = "Find friends connected to the same Wi-Fi or hotspot",
+                            checked = identity.autoDiscovery,
+                            onCheckedChange = onSetAutoDiscovery,
+                            tag = "auto_discovery_switch"
+                        )
 
                         Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                            Text("Appearance", style = MaterialTheme.typography.titleSmall)
+                            Text("Theme", style = MaterialTheme.typography.titleSmall)
                             SingleChoiceSegmentedButtonRow(modifier = Modifier.fillMaxWidth()) {
                                 val modes = listOf(ThemeMode.DARK, ThemeMode.LIGHT, ThemeMode.SYSTEM)
                                 modes.forEachIndexed { idx, mode ->
@@ -303,70 +272,124 @@ fun IdentityScreen(
                                 }
                             }
                         }
+                    }
+                }
+            }
 
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.spacedBy(10.dp)
+            // Collapsible Advanced Security & Network Diagnostics
+            item {
+                Surface(
+                    shape = RoundedCornerShape(20.dp),
+                    color = MaterialTheme.colorScheme.surfaceContainerLow,
+                    border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant)
+                ) {
+                    Column(modifier = Modifier.fillMaxWidth()) {
+                        Surface(
+                            onClick = { showAdvanced = !showAdvanced },
+                            color = MaterialTheme.colorScheme.surfaceContainerLow,
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .testTag("advanced_security_toggle")
                         ) {
-                            OutlinedButton(
-                                onClick = onRotateKeys,
+                            Row(
                                 modifier = Modifier
-                                    .weight(1f)
-                                    .height(48.dp)
-                                    .testTag("rotate_keys_button")
+                                    .fillMaxWidth()
+                                    .padding(16.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.SpaceBetween
                             ) {
-                                Icon(Icons.Filled.Key, contentDescription = null, modifier = Modifier.size(18.dp))
-                                Spacer(Modifier.size(6.dp))
-                                Text("Rotate Keys")
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(10.dp)
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Filled.Security,
+                                        contentDescription = null,
+                                        tint = MaterialTheme.colorScheme.primary
+                                    )
+                                    Text("Advanced Security & Network", style = MaterialTheme.typography.titleSmall)
+                                }
+                                Icon(
+                                    imageVector = if (showAdvanced) Icons.Filled.ExpandLess else Icons.Filled.ExpandMore,
+                                    contentDescription = if (showAdvanced) "Collapse" else "Expand"
+                                )
                             }
-                            Button(
-                                onClick = { showWipeConfirm = true },
-                                colors = ButtonDefaults.buttonColors(
-                                    containerColor = MaterialTheme.colorScheme.error,
-                                    contentColor = MaterialTheme.colorScheme.onError
-                                ),
+                        }
+
+                        AnimatedVisibility(visible = showAdvanced) {
+                            Column(
                                 modifier = Modifier
-                                    .weight(1f)
-                                    .height(48.dp)
-                                    .testTag("wipe_vault_button")
+                                    .fillMaxWidth()
+                                    .padding(start = 16.dp, end = 16.dp, bottom = 16.dp),
+                                verticalArrangement = Arrangement.spacedBy(12.dp)
                             ) {
-                                Icon(Icons.Filled.DeleteForever, contentDescription = null, modifier = Modifier.size(18.dp))
-                                Spacer(Modifier.size(6.dp))
-                                Text("Wipe Vault")
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(12.dp)
+                                ) {
+                                    CryptographicSigil(
+                                        fingerprint = identity.fingerprint,
+                                        modifier = Modifier.size(56.dp)
+                                    )
+                                    Column(modifier = Modifier.weight(1f)) {
+                                        Text("Node ID: ${identity.nodeId}", style = MaterialTheme.typography.labelSmall)
+                                        Text(
+                                            text = identity.fingerprint,
+                                            style = MaterialTheme.typography.labelSmall,
+                                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                                        )
+                                    }
+                                }
+                                Text(
+                                    text = "LAN :${nodeStatus.tcpPort} · WAN ${nodeStatus.publicIp.ifEmpty { "—" }}:${nodeStatus.publicUdpPort} · Relays: ${nodeStatus.relayCount}",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.spacedBy(10.dp)
+                                ) {
+                                    OutlinedButton(
+                                        onClick = onRotateKeys,
+                                        modifier = Modifier
+                                            .weight(1f)
+                                            .height(48.dp)
+                                            .testTag("rotate_keys_button")
+                                    ) {
+                                        Icon(Icons.Filled.Key, contentDescription = null, modifier = Modifier.size(18.dp))
+                                        Spacer(Modifier.size(6.dp))
+                                        Text("New Keys")
+                                    }
+                                    Button(
+                                        onClick = { showWipeConfirm = true },
+                                        colors = ButtonDefaults.buttonColors(
+                                            containerColor = MaterialTheme.colorScheme.error,
+                                            contentColor = MaterialTheme.colorScheme.onError
+                                        ),
+                                        modifier = Modifier
+                                            .weight(1f)
+                                            .height(48.dp)
+                                            .testTag("wipe_vault_button")
+                                    ) {
+                                        Icon(Icons.Filled.DeleteForever, contentDescription = null, modifier = Modifier.size(18.dp))
+                                        Spacer(Modifier.size(6.dp))
+                                        Text("Reset App")
+                                    }
+                                }
                             }
                         }
                     }
                 }
             }
 
-            item {
-                Row(
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(8.dp)
-                ) {
-                    Icon(
-                        imageVector = Icons.Filled.Security,
-                        contentDescription = null,
-                        tint = MaterialTheme.colorScheme.primary,
-                        modifier = Modifier.size(18.dp)
-                    )
+            if (callLogs.isNotEmpty()) {
+                item {
                     Text(
-                        text = "Recent Encrypted Call Logs (${callLogs.size})",
+                        text = "Recent Calls (${callLogs.size})",
                         style = MaterialTheme.typography.titleMedium
                     )
                 }
-            }
-
-            if (callLogs.isEmpty()) {
-                item {
-                    Text(
-                        text = "No encrypted voice calls recorded yet.",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant
-                    )
-                }
-            } else {
-                items(callLogs.take(15), key = { it.id }) { log ->
+                items(callLogs.take(10), key = { it.id }) { log ->
                     Surface(
                         shape = RoundedCornerShape(16.dp),
                         color = MaterialTheme.colorScheme.surfaceContainerLow,
@@ -415,25 +438,63 @@ fun IdentityScreen(
         }
     }
 
-    if (showEditAlias) {
-        var newAlias by remember { mutableStateOf(identity.displayName) }
+    if (showEditProfile) {
+        var newName by remember { mutableStateOf(identity.displayName) }
+        var newBio by remember { mutableStateOf(identity.bio) }
+        var newAvatar by remember { mutableStateOf(identity.avatarB64) }
+
+        val dialogPhotoPicker = rememberLauncherForActivityResult(
+            contract = ActivityResultContracts.PickVisualMedia()
+        ) { uri ->
+            if (uri != null) {
+                val encoded = onCompressAvatar(uri)
+                if (encoded.isNotEmpty()) newAvatar = encoded
+            }
+        }
+
         AlertDialog(
-            onDismissRequest = { showEditAlias = false },
-            title = { Text("Update Local Alias") },
+            onDismissRequest = { showEditProfile = false },
+            title = { Text("Edit Profile") },
             text = {
-                OutlinedTextField(
-                    value = newAlias,
-                    onValueChange = { newAlias = it },
-                    singleLine = true,
-                    label = { Text("Node Alias") },
-                    modifier = Modifier.testTag("edit_alias_input")
-                )
+                Column(
+                    verticalArrangement = Arrangement.spacedBy(12.dp),
+                    horizontalAlignment = Alignment.CenterHorizontally
+                ) {
+                    ProfileAvatarPicker(
+                        name = newName.ifBlank { "C" },
+                        avatarB64 = newAvatar,
+                        size = 76.dp,
+                        onPickPhoto = {
+                            dialogPhotoPicker.launch(
+                                PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)
+                            )
+                        }
+                    )
+                    OutlinedTextField(
+                        value = newName,
+                        onValueChange = { newName = it },
+                        singleLine = true,
+                        label = { Text("Your Name") },
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .testTag("edit_alias_input")
+                    )
+                    OutlinedTextField(
+                        value = newBio,
+                        onValueChange = { if (it.length <= 120) newBio = it },
+                        maxLines = 2,
+                        label = { Text("Bio / About") },
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .testTag("edit_bio_input")
+                    )
+                }
             },
             confirmButton = {
                 Button(
                     onClick = {
-                        onUpdateAlias(newAlias)
-                        showEditAlias = false
+                        onSaveProfile(newName, newBio, newAvatar)
+                        showEditProfile = false
                     },
                     modifier = Modifier.testTag("save_alias_button")
                 ) {
@@ -441,37 +502,46 @@ fun IdentityScreen(
                 }
             },
             dismissButton = {
-                TextButton(onClick = { showEditAlias = false }) { Text("Cancel") }
+                TextButton(onClick = { showEditProfile = false }) { Text("Cancel") }
             }
         )
     }
 
     if (showEditPhone) {
-        var newPhone by remember { mutableStateOf(identity.phoneNumber) }
+        val (initialCountry, initialLocal) = remember(identity.phoneNumber, identity.countryDialCode) {
+            if (identity.phoneNumber.isNotEmpty()) {
+                InternationalCountryCodes.splitPhoneNumber(identity.phoneNumber)
+            } else {
+                InternationalCountryCodes.findByDialCode(identity.countryDialCode) to ""
+            }
+        }
+        var selectedDial by remember { mutableStateOf(initialCountry.dialCode) }
+        var newPhone by remember { mutableStateOf(initialLocal) }
+
         AlertDialog(
             onDismissRequest = { showEditPhone = false },
-            title = { Text("Zero-Knowledge Phone Directory") },
+            title = { Text("Your Phone Number") },
             text = {
-                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
                     Text(
-                        text = "Your number is hashed & encrypted locally so friends who enter it can fetch your Node Card with zero central servers. Leave blank to unlink.",
+                        text = "Friends can add you using this number. It stays encrypted locally.",
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
-                    OutlinedTextField(
-                        value = newPhone,
-                        onValueChange = { newPhone = it },
-                        singleLine = true,
-                        label = { Text("Phone Number (+880...)") },
-                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Phone),
-                        modifier = Modifier.testTag("edit_phone_input")
+                    PhoneNumberWithCountryField(
+                        phoneNumber = newPhone,
+                        onPhoneNumberChange = { newPhone = it },
+                        selectedDialCode = selectedDial,
+                        onDialCodeSelected = { selectedDial = it.dialCode },
+                        label = "Phone Number",
+                        testTagPrefix = "edit_phone"
                     )
                 }
             },
             confirmButton = {
                 Button(
                     onClick = {
-                        onUpdatePhone(newPhone)
+                        onUpdatePhone(newPhone, selectedDial)
                         showEditPhone = false
                     },
                     modifier = Modifier.testTag("save_phone_button")
@@ -488,9 +558,9 @@ fun IdentityScreen(
     if (showWipeConfirm) {
         AlertDialog(
             onDismissRequest = { showWipeConfirm = false },
-            title = { Text("Wipe Local Cryndal Vault?") },
+            title = { Text("Reset Cryndal Chat?") },
             text = {
-                Text("This permanently erases your ECDH identity keypair, all P2P message histories, call logs, and downloaded vault files on this device.")
+                Text("This permanently erases your profile, encryption keys, chats, and downloaded files from this device.")
             },
             confirmButton = {
                 Button(
@@ -501,12 +571,41 @@ fun IdentityScreen(
                     colors = ButtonDefaults.buttonColors(containerColor = MaterialTheme.colorScheme.error),
                     modifier = Modifier.testTag("confirm_wipe_button")
                 ) {
-                    Text("Wipe Everything")
+                    Text("Reset Everything")
                 }
             },
             dismissButton = {
                 TextButton(onClick = { showWipeConfirm = false }) { Text("Cancel") }
             }
+        )
+    }
+}
+
+@Composable
+private fun SettingSwitchRow(
+    title: String,
+    subtitle: String,
+    checked: Boolean,
+    onCheckedChange: (Boolean) -> Unit,
+    tag: String
+) {
+    Row(
+        modifier = Modifier.fillMaxWidth(),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(12.dp)
+    ) {
+        Column(modifier = Modifier.weight(1f)) {
+            Text(title, style = MaterialTheme.typography.titleSmall)
+            Text(
+                text = subtitle,
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant
+            )
+        }
+        Switch(
+            checked = checked,
+            onCheckedChange = onCheckedChange,
+            modifier = Modifier.testTag(tag)
         )
     }
 }

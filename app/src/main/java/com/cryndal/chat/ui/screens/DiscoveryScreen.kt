@@ -27,10 +27,9 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Bluetooth
 import androidx.compose.material.icons.filled.ContentCopy
-import androidx.compose.material.icons.filled.Link
+import androidx.compose.material.icons.filled.PersonAdd
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Share
-import androidx.compose.material.icons.filled.WifiTethering
 import androidx.compose.material3.Button
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -111,7 +110,7 @@ fun DiscoveryScreen(
             onGrantMeshPermissions()
             onRefresh()
         } else {
-            onCopyFeedback("Bluetooth & Wi-Fi Direct permissions are needed for offline mesh")
+            onCopyFeedback("Nearby permissions are needed to find Bluetooth & Wi-Fi friends")
         }
     }
 
@@ -134,11 +133,11 @@ fun DiscoveryScreen(
                 ) {
                     Column {
                         Text(
-                            text = "Mesh & WAN Radar",
+                            text = "Find Friends",
                             style = MaterialTheme.typography.headlineMedium
                         )
                         Text(
-                            text = "Bluetooth Mesh · Wi-Fi Direct · Same Wi-Fi · Cross-City WAN",
+                            text = "Nearby offline devices or by phone number",
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant
                         )
@@ -149,9 +148,24 @@ fun DiscoveryScreen(
                     ) {
                         Icon(
                             imageVector = Icons.Filled.Refresh,
-                            contentDescription = "Refresh discovery"
+                            contentDescription = "Scan again"
                         )
                     }
+                }
+            }
+
+            item {
+                Button(
+                    onClick = onOpenConnectSheet,
+                    shape = RoundedCornerShape(16.dp),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(52.dp)
+                        .testTag("radar_manual_connect_button")
+                ) {
+                    Icon(Icons.Filled.PersonAdd, contentDescription = null, modifier = Modifier.size(20.dp))
+                    Spacer(Modifier.size(8.dp))
+                    Text("Add Friend by Phone Number")
                 }
             }
 
@@ -179,12 +193,12 @@ fun DiscoveryScreen(
                                 )
                                 Column(modifier = Modifier.weight(1f)) {
                                     Text(
-                                        text = "Enable Offline Bluetooth & Wi-Fi Direct Mesh",
+                                        text = "Turn On Offline Nearby Search",
                                         style = MaterialTheme.typography.titleSmall,
                                         color = MaterialTheme.colorScheme.onSecondaryContainer
                                     )
                                     Text(
-                                        text = "Grant nearby radio permissions to discover and relay encrypted messages with zero internet.",
+                                        text = "Allow Bluetooth and Wi-Fi access so friends nearby show up even without internet.",
                                         style = MaterialTheme.typography.bodySmall,
                                         color = MaterialTheme.colorScheme.onSecondaryContainer
                                     )
@@ -197,7 +211,7 @@ fun DiscoveryScreen(
                                     .height(48.dp)
                                     .testTag("grant_mesh_permissions_button")
                             ) {
-                                Text("Grant Nearby Mesh Permissions")
+                                Text("Allow Nearby Access")
                             }
                         }
                     }
@@ -220,7 +234,7 @@ fun DiscoveryScreen(
                         AnimatedRadarCanvas(
                             isScanning = nodeStatus.isDiscovering || nodeStatus.bluetoothActive || nodeStatus.wifiDirectActive,
                             peerCount = discoveredPeers.size,
-                            modifier = Modifier.size(150.dp)
+                            modifier = Modifier.size(136.dp)
                         )
 
                         FlowRow(
@@ -231,128 +245,15 @@ fun DiscoveryScreen(
                             RadioStatusBadge("Same Wi-Fi", nodeStatus.isDiscovering)
                             RadioStatusBadge("Wi-Fi Direct", nodeStatus.wifiDirectActive)
                             RadioStatusBadge("Bluetooth", nodeStatus.bluetoothActive)
-                            RadioStatusBadge("Mesh Hops: ${nodeStatus.meshRelayedCount}", nodeStatus.meshRelayedCount > 0)
+                            RadioStatusBadge("Internet", nodeStatus.relayCount > 0)
                         }
 
-                        val lanLabel = if (nodeStatus.localAddresses.isNotEmpty()) {
-                            "${nodeStatus.localAddresses.first()}:${nodeStatus.tcpPort}"
-                        } else {
-                            "127.0.0.1:${nodeStatus.tcpPort}"
-                        }
-                        val wanLabel = if (nodeStatus.publicIp.isNotEmpty()) {
-                            "${nodeStatus.publicIp}:${nodeStatus.publicUdpPort}"
-                        } else {
-                            "Probing STUN..."
-                        }
-                        Text(
-                            text = "WAN STUN: $wanLabel · ${nodeStatus.natType.name.replace('_', ' ')}",
-                            style = MaterialTheme.typography.labelMedium,
-                            color = MaterialTheme.colorScheme.primary
-                        )
-                        Text(
-                            text = "LAN: $lanLabel · Relays: ${nodeStatus.relayCount}/3" +
-                                if (nodeStatus.upnpMappedPort > 0) " · UPnP :${nodeStatus.upnpMappedPort}" else "",
-                            style = MaterialTheme.typography.labelSmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant
-                        )
-
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.spacedBy(10.dp)
-                        ) {
-                            OutlinedButton(
-                                onClick = onOpenConnectSheet,
-                                modifier = Modifier
-                                    .weight(1f)
-                                    .height(48.dp)
-                                    .testTag("radar_manual_connect_button")
-                            ) {
-                                Icon(Icons.Filled.Link, contentDescription = null, modifier = Modifier.size(18.dp))
-                                Spacer(Modifier.size(6.dp))
-                                Text("Find / Connect")
-                            }
-                            Button(
-                                onClick = onRunLoopbackTest,
-                                enabled = !isConnecting,
-                                modifier = Modifier
-                                    .weight(1f)
-                                    .height(48.dp)
-                                    .testTag("radar_loopback_button")
-                            ) {
-                                Icon(Icons.Filled.WifiTethering, contentDescription = null, modifier = Modifier.size(18.dp))
-                                Spacer(Modifier.size(6.dp))
-                                Text("Self-Test")
-                            }
-                        }
-                    }
-                }
-            }
-
-            if (shareableToken != null) {
-                item {
-                    Surface(
-                        shape = RoundedCornerShape(20.dp),
-                        color = MaterialTheme.colorScheme.surfaceContainerLow,
-                        border = BorderStroke(1.dp, MaterialTheme.colorScheme.primary.copy(alpha = 0.35f))
-                    ) {
-                        Column(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .padding(16.dp),
-                            verticalArrangement = Arrangement.spacedBy(10.dp)
-                        ) {
+                        if (discoveredPeers.isEmpty()) {
                             Text(
-                                text = "Your Global Cryndal Node Token (Cross-City)",
-                                style = MaterialTheme.typography.titleSmall
-                            )
-                            Text(
-                                text = "Share your Phone Number or this Token with a friend in another city. Cryndal uses STUN UDP hole-punching + decentralized E2EE relay with zero main servers.",
+                                text = "Looking for nearby Cryndal users on Bluetooth & Wi-Fi...",
                                 style = MaterialTheme.typography.bodySmall,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant
                             )
-                            Text(
-                                text = shareableToken,
-                                style = MaterialTheme.typography.labelSmall,
-                                color = MaterialTheme.colorScheme.primary,
-                                maxLines = 2,
-                                overflow = TextOverflow.Ellipsis
-                            )
-                            Row(
-                                modifier = Modifier.fillMaxWidth(),
-                                horizontalArrangement = Arrangement.spacedBy(10.dp)
-                            ) {
-                                OutlinedButton(
-                                    onClick = {
-                                        clipboard.setText(AnnotatedString(shareableToken))
-                                        onCopyFeedback("Node invite token copied")
-                                    },
-                                    modifier = Modifier
-                                        .weight(1f)
-                                        .height(48.dp)
-                                        .testTag("copy_node_token_button")
-                                ) {
-                                    Icon(Icons.Filled.ContentCopy, contentDescription = null, modifier = Modifier.size(17.dp))
-                                    Spacer(Modifier.size(6.dp))
-                                    Text("Copy Token")
-                                }
-                                Button(
-                                    onClick = {
-                                        val shareIntent = Intent(Intent.ACTION_SEND).apply {
-                                            type = "text/plain"
-                                            putExtra(Intent.EXTRA_TEXT, shareableToken)
-                                        }
-                                        context.startActivity(Intent.createChooser(shareIntent, "Share Cryndal Node Token"))
-                                    },
-                                    modifier = Modifier
-                                        .weight(1f)
-                                        .height(48.dp)
-                                        .testTag("share_node_token_button")
-                                ) {
-                                    Icon(Icons.Filled.Share, contentDescription = null, modifier = Modifier.size(17.dp))
-                                    Spacer(Modifier.size(6.dp))
-                                    Text("Share")
-                                }
-                            }
                         }
                     }
                 }
@@ -360,7 +261,7 @@ fun DiscoveryScreen(
 
             item {
                 Text(
-                    text = "Nearby Offline Mesh & Wi-Fi Peers (${discoveredPeers.size})",
+                    text = "Nearby Devices (${discoveredPeers.size})",
                     style = MaterialTheme.typography.titleMedium
                 )
             }
@@ -375,15 +276,15 @@ fun DiscoveryScreen(
                         Column(
                             modifier = Modifier
                                 .fillMaxWidth()
-                                .padding(18.dp),
+                                .padding(16.dp),
                             verticalArrangement = Arrangement.spacedBy(6.dp)
                         ) {
                             Text(
-                                text = "Scanning Bluetooth, Wi-Fi Direct & Same Wi-Fi...",
+                                text = "No nearby devices found yet",
                                 style = MaterialTheme.typography.titleSmall
                             )
                             Text(
-                                text = "Bring another Cryndal device nearby for offline Bluetooth / Wi-Fi Direct mesh, join the same Wi-Fi/Hotspot, or search a friend's Phone Number via Find / Connect.",
+                                text = "Ask your friend to open Cryndal Chat nearby, or tap 'Add Friend by Phone Number' above to connect over the internet.",
                                 style = MaterialTheme.typography.bodySmall,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant
                             )
@@ -393,14 +294,9 @@ fun DiscoveryScreen(
             } else {
                 items(discoveredPeers, key = { "${it.transport.name}_${it.serviceName}_${it.host}" }) { peer ->
                     val transportLabel = when (peer.transport) {
-                        DiscoveryTransport.BLUETOOTH_MESH -> "BT MESH"
-                        DiscoveryTransport.WIFI_DIRECT -> "WI-FI DIRECT"
-                        DiscoveryTransport.MDNS_WIFI -> "SAME WI-FI"
-                    }
-                    val endpointLabel = when (peer.transport) {
-                        DiscoveryTransport.BLUETOOTH_MESH -> peer.bluetoothAddress.ifEmpty { peer.host }
-                        DiscoveryTransport.WIFI_DIRECT -> peer.wifiDirectAddress.ifEmpty { peer.host }
-                        DiscoveryTransport.MDNS_WIFI -> "${peer.host}:${peer.port}"
+                        DiscoveryTransport.BLUETOOTH_MESH -> "Bluetooth"
+                        DiscoveryTransport.WIFI_DIRECT -> "Wi-Fi Direct"
+                        DiscoveryTransport.MDNS_WIFI -> "Same Wi-Fi"
                     }
                     Surface(
                         shape = RoundedCornerShape(18.dp),
@@ -416,34 +312,16 @@ fun DiscoveryScreen(
                         ) {
                             PeerAvatar(name = peer.displayName, isOnline = true, size = 46.dp)
                             Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(3.dp)) {
-                                Row(
-                                    verticalAlignment = Alignment.CenterVertically,
-                                    horizontalArrangement = Arrangement.spacedBy(6.dp)
-                                ) {
-                                    Text(
-                                        text = peer.displayName,
-                                        style = MaterialTheme.typography.titleMedium,
-                                        maxLines = 1,
-                                        overflow = TextOverflow.Ellipsis
-                                    )
-                                    Surface(
-                                        shape = RoundedCornerShape(6.dp),
-                                        color = MaterialTheme.colorScheme.primary.copy(alpha = 0.14f)
-                                    ) {
-                                        Text(
-                                            text = transportLabel,
-                                            style = MaterialTheme.typography.labelSmall,
-                                            color = MaterialTheme.colorScheme.primary,
-                                            modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
-                                        )
-                                    }
-                                }
                                 Text(
-                                    text = endpointLabel,
-                                    style = MaterialTheme.typography.labelSmall,
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    text = peer.displayName,
+                                    style = MaterialTheme.typography.titleMedium,
                                     maxLines = 1,
                                     overflow = TextOverflow.Ellipsis
+                                )
+                                Text(
+                                    text = transportLabel,
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = MaterialTheme.colorScheme.primary
                                 )
                             }
                             Button(
@@ -453,7 +331,80 @@ fun DiscoveryScreen(
                                     .height(48.dp)
                                     .testTag("connect_discovered_${peer.peerId}")
                             ) {
-                                Text("Pair")
+                                Text("Connect")
+                            }
+                        }
+                    }
+                }
+            }
+
+            if (shareableToken != null) {
+                item {
+                    Surface(
+                        shape = RoundedCornerShape(20.dp),
+                        color = MaterialTheme.colorScheme.surfaceContainerLow,
+                        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant)
+                    ) {
+                        Column(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(16.dp),
+                            verticalArrangement = Arrangement.spacedBy(10.dp)
+                        ) {
+                            Text(
+                                text = "Share My Invite Link",
+                                style = MaterialTheme.typography.titleSmall
+                            )
+                            Text(
+                                text = "Friends can paste this invite code in 'Add a Friend' to connect anytime.",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.spacedBy(10.dp)
+                            ) {
+                                OutlinedButton(
+                                    onClick = {
+                                        clipboard.setText(AnnotatedString(shareableToken))
+                                        onCopyFeedback("Invite link copied")
+                                    },
+                                    modifier = Modifier
+                                        .weight(1f)
+                                        .height(48.dp)
+                                        .testTag("copy_node_token_button")
+                                ) {
+                                    Icon(Icons.Filled.ContentCopy, contentDescription = null, modifier = Modifier.size(17.dp))
+                                    Spacer(Modifier.size(6.dp))
+                                    Text("Copy")
+                                }
+                                Button(
+                                    onClick = {
+                                        val shareIntent = Intent(Intent.ACTION_SEND).apply {
+                                            type = "text/plain"
+                                            putExtra(Intent.EXTRA_TEXT, shareableToken)
+                                        }
+                                        context.startActivity(Intent.createChooser(shareIntent, "Share Cryndal Invite"))
+                                    },
+                                    modifier = Modifier
+                                        .weight(1f)
+                                        .height(48.dp)
+                                        .testTag("share_node_token_button")
+                                ) {
+                                    Icon(Icons.Filled.Share, contentDescription = null, modifier = Modifier.size(17.dp))
+                                    Spacer(Modifier.size(6.dp))
+                                    Text("Share")
+                                }
+                            }
+                            OutlinedButton(
+                                onClick = onRunLoopbackTest,
+                                enabled = !isConnecting,
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .height(48.dp)
+                                    .testTag("radar_loopback_button")
+                            ) {
+                                Text("Run Built-in Encryption Test")
                             }
                         }
                     }
@@ -479,4 +430,3 @@ private fun RadioStatusBadge(label: String, active: Boolean) {
         )
     }
 }
-

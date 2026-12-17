@@ -1,5 +1,7 @@
 package com.cryndal.chat.ui.components
 
+import android.graphics.BitmapFactory
+import android.util.Base64
 import androidx.compose.animation.core.LinearEasing
 import androidx.compose.animation.core.RepeatMode
 import androidx.compose.animation.core.animateFloat
@@ -8,6 +10,7 @@ import androidx.compose.animation.core.rememberInfiniteTransition
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Canvas
+import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -19,29 +22,40 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.ArrowDropDown
 import androidx.compose.material.icons.filled.Call
 import androidx.compose.material.icons.filled.CallEnd
+import androidx.compose.material.icons.filled.CameraAlt
 import androidx.compose.material.icons.filled.Lock
+import androidx.compose.material.icons.filled.Phone
+import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.filled.VerifiedUser
 import androidx.compose.material3.Button
-import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.SegmentedButton
+import androidx.compose.material3.SegmentedButtonDefaults
+import androidx.compose.material3.SingleChoiceSegmentedButtonRow
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
@@ -53,12 +67,19 @@ import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
+import com.cryndal.chat.crypto.CountryDialCode
+import com.cryndal.chat.crypto.InternationalCountryCodes
+import com.cryndal.chat.data.local.PeerEntity
+import com.cryndal.chat.data.local.TransportMode
 import com.cryndal.chat.p2p.CallState
 import java.text.SimpleDateFormat
 import java.util.Date
@@ -69,6 +90,7 @@ import kotlin.math.abs
 fun PeerAvatar(
     name: String,
     isOnline: Boolean,
+    avatarB64: String = "",
     size: Dp = 48.dp,
     modifier: Modifier = Modifier
 ) {
@@ -77,6 +99,14 @@ fun PeerAvatar(
     val secondary = MaterialTheme.colorScheme.secondary
     val tertiary = MaterialTheme.colorScheme.tertiary
     val surface = MaterialTheme.colorScheme.surface
+
+    val decodedBitmap = remember(avatarB64) {
+        if (avatarB64.isBlank()) null
+        else runCatching {
+            val bytes = Base64.decode(avatarB64, Base64.DEFAULT)
+            BitmapFactory.decodeByteArray(bytes, 0, bytes.size)?.asImageBitmap()
+        }.getOrNull()
+    }
 
     Box(modifier = modifier.size(size)) {
         Box(
@@ -91,12 +121,21 @@ fun PeerAvatar(
                 .border(1.5.dp, primary.copy(alpha = 0.6f), CircleShape),
             contentAlignment = Alignment.Center
         ) {
-            Text(
-                text = initial,
-                style = MaterialTheme.typography.titleMedium,
-                fontWeight = FontWeight.Bold,
-                color = MaterialTheme.colorScheme.onSurface
-            )
+            if (decodedBitmap != null) {
+                Image(
+                    bitmap = decodedBitmap,
+                    contentDescription = "$name profile photo",
+                    contentScale = ContentScale.Crop,
+                    modifier = Modifier.fillMaxSize()
+                )
+            } else {
+                Text(
+                    text = initial,
+                    style = MaterialTheme.typography.titleMedium,
+                    fontWeight = FontWeight.Bold,
+                    color = MaterialTheme.colorScheme.onSurface
+                )
+            }
         }
         if (isOnline) {
             Box(
@@ -111,6 +150,377 @@ fun PeerAvatar(
             )
         }
     }
+}
+
+@Composable
+fun ProfileAvatarPicker(
+    name: String,
+    avatarB64: String,
+    size: Dp = 88.dp,
+    onPickPhoto: () -> Unit,
+    modifier: Modifier = Modifier
+) {
+    Box(
+        modifier = modifier
+            .size(size)
+            .clip(CircleShape)
+            .clickable(onClick = onPickPhoto)
+            .testTag("pick_profile_photo_button"),
+        contentAlignment = Alignment.Center
+    ) {
+        PeerAvatar(
+            name = name.ifBlank { "C" },
+            isOnline = false,
+            avatarB64 = avatarB64,
+            size = size
+        )
+        Surface(
+            shape = CircleShape,
+            color = MaterialTheme.colorScheme.primary,
+            border = BorderStroke(2.dp, MaterialTheme.colorScheme.surface),
+            modifier = Modifier
+                .align(Alignment.BottomEnd)
+                .size(28.dp)
+        ) {
+            Box(contentAlignment = Alignment.Center) {
+                Icon(
+                    imageVector = Icons.Filled.CameraAlt,
+                    contentDescription = "Choose profile photo",
+                    tint = MaterialTheme.colorScheme.onPrimary,
+                    modifier = Modifier.size(15.dp)
+                )
+            }
+        }
+    }
+}
+
+@Composable
+fun PhoneNumberWithCountryField(
+    phoneNumber: String,
+    onPhoneNumberChange: (String) -> Unit,
+    selectedDialCode: String,
+    onDialCodeSelected: (CountryDialCode) -> Unit,
+    label: String = "Phone Number",
+    placeholder: String = "1712345678",
+    supportingText: String? = null,
+    testTagPrefix: String = "phone"
+) {
+    var showCountrySheet by remember { mutableStateOf(false) }
+    val selectedCountry = remember(selectedDialCode) {
+        InternationalCountryCodes.findByDialCode(selectedDialCode)
+    }
+
+    Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            Surface(
+                onClick = { showCountrySheet = true },
+                shape = RoundedCornerShape(14.dp),
+                color = MaterialTheme.colorScheme.surfaceContainerLow,
+                border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline),
+                modifier = Modifier
+                    .height(56.dp)
+                    .testTag("${testTagPrefix}_country_button")
+            ) {
+                Row(
+                    modifier = Modifier.padding(horizontal = 10.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(4.dp)
+                ) {
+                    Text(
+                        text = "${selectedCountry.flag} ${selectedCountry.dialCode}",
+                        style = MaterialTheme.typography.titleSmall,
+                        maxLines = 1
+                    )
+                    Icon(
+                        imageVector = Icons.Filled.ArrowDropDown,
+                        contentDescription = "Select country code",
+                        modifier = Modifier.size(18.dp)
+                    )
+                }
+            }
+            OutlinedTextField(
+                value = phoneNumber,
+                onValueChange = onPhoneNumberChange,
+                label = { Text(label) },
+                placeholder = { Text(placeholder) },
+                keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Phone),
+                singleLine = true,
+                shape = RoundedCornerShape(14.dp),
+                modifier = Modifier
+                    .weight(1f)
+                    .testTag("${testTagPrefix}_number_input")
+            )
+        }
+        if (!supportingText.isNullOrBlank()) {
+            Text(
+                text = supportingText,
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                modifier = Modifier.padding(horizontal = 4.dp)
+            )
+        }
+    }
+
+    if (showCountrySheet) {
+        CountryCodeSheet(
+            selectedDialCode = selectedCountry.dialCode,
+            onSelect = {
+                onDialCodeSelected(it)
+                showCountrySheet = false
+            },
+            onDismiss = { showCountrySheet = false }
+        )
+    }
+}
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+fun CountryCodeSheet(
+    selectedDialCode: String,
+    onSelect: (CountryDialCode) -> Unit,
+    onDismiss: () -> Unit
+) {
+    var query by remember { mutableStateOf("") }
+    val filtered = remember(query) {
+        val q = query.trim().lowercase()
+        if (q.isEmpty()) InternationalCountryCodes.ALL
+        else InternationalCountryCodes.ALL.filter {
+            it.name.lowercase().contains(q) ||
+                it.dialCode.contains(q) ||
+                it.iso.lowercase().contains(q)
+        }
+    }
+
+    ModalBottomSheet(
+        onDismissRequest = onDismiss,
+        containerColor = MaterialTheme.colorScheme.surface
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .heightIn(max = 520.dp)
+                .padding(horizontal = 20.dp),
+            verticalArrangement = Arrangement.spacedBy(12.dp)
+        ) {
+            Text(
+                text = "Select Country Code",
+                style = MaterialTheme.typography.titleLarge
+            )
+            OutlinedTextField(
+                value = query,
+                onValueChange = { query = it },
+                placeholder = { Text("Search country or +code...") },
+                leadingIcon = { Icon(Icons.Filled.Search, contentDescription = null) },
+                singleLine = true,
+                shape = RoundedCornerShape(14.dp),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .testTag("country_search_input")
+            )
+            LazyColumn(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .weight(1f, fill = false),
+                verticalArrangement = Arrangement.spacedBy(4.dp)
+            ) {
+                items(filtered, key = { "${it.iso}_${it.dialCode}" }) { item ->
+                    val isSelected = item.dialCode == selectedDialCode
+                    Surface(
+                        onClick = { onSelect(item) },
+                        shape = RoundedCornerShape(12.dp),
+                        color = if (isSelected) {
+                            MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.55f)
+                        } else {
+                            Color.Transparent
+                        },
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .heightIn(min = 48.dp)
+                            .testTag("country_item_${item.iso}")
+                    ) {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = 12.dp, vertical = 10.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.SpaceBetween
+                        ) {
+                            Row(
+                                modifier = Modifier.weight(1f),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(10.dp)
+                            ) {
+                                Text(text = item.flag, style = MaterialTheme.typography.titleMedium)
+                                Text(
+                                    text = item.name,
+                                    style = MaterialTheme.typography.bodyLarge,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                            }
+                            Text(
+                                text = item.dialCode,
+                                style = MaterialTheme.typography.titleSmall,
+                                color = MaterialTheme.colorScheme.primary
+                            )
+                        }
+                    }
+                }
+            }
+            Spacer(modifier = Modifier.height(12.dp))
+        }
+    }
+}
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+fun PeerProfileSheet(
+    peer: PeerEntity,
+    isOnline: Boolean,
+    onVerifySafety: () -> Unit,
+    onCall: () -> Unit,
+    onDismiss: () -> Unit
+) {
+    ModalBottomSheet(
+        onDismissRequest = onDismiss,
+        containerColor = MaterialTheme.colorScheme.surface
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 24.dp, vertical = 12.dp),
+            horizontalAlignment = Alignment.CenterHorizontally,
+            verticalArrangement = Arrangement.spacedBy(12.dp)
+        ) {
+            PeerAvatar(
+                name = peer.displayName,
+                isOnline = isOnline,
+                avatarB64 = peer.avatarB64,
+                size = 84.dp
+            )
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(6.dp)
+            ) {
+                Text(
+                    text = peer.displayName,
+                    style = MaterialTheme.typography.headlineSmall
+                )
+                if (peer.isVerified) {
+                    Icon(
+                        imageVector = Icons.Filled.VerifiedUser,
+                        contentDescription = "Verified friend",
+                        tint = MaterialTheme.colorScheme.primary,
+                        modifier = Modifier.size(20.dp)
+                    )
+                }
+            }
+            Text(
+                text = peer.bio.ifBlank { "No bio added yet" },
+                style = MaterialTheme.typography.bodyMedium,
+                color = MaterialTheme.colorScheme.onSurfaceVariant
+            )
+            if (peer.phoneNumber.isNotBlank()) {
+                Surface(
+                    shape = RoundedCornerShape(14.dp),
+                    color = MaterialTheme.colorScheme.surfaceContainerLow,
+                    border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Row(
+                        modifier = Modifier.padding(14.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(10.dp)
+                    ) {
+                        Icon(
+                            imageVector = Icons.Filled.Phone,
+                            contentDescription = null,
+                            tint = MaterialTheme.colorScheme.primary,
+                            modifier = Modifier.size(18.dp)
+                        )
+                        Text(text = peer.phoneNumber, style = MaterialTheme.typography.titleSmall)
+                    }
+                }
+            }
+            Surface(
+                shape = RoundedCornerShape(14.dp),
+                color = MaterialTheme.colorScheme.surfaceContainerLow,
+                border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Row(
+                    modifier = Modifier.padding(14.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
+                    Icon(
+                        imageVector = Icons.Filled.Lock,
+                        contentDescription = null,
+                        tint = MaterialTheme.colorScheme.primary,
+                        modifier = Modifier.size(18.dp)
+                    )
+                    Column {
+                        Text(
+                            text = if (isOnline) "Connected (${friendlyTransportLabel(peer.transportMode)})"
+                            else "Private End-to-End Encryption",
+                            style = MaterialTheme.typography.labelLarge
+                        )
+                        Text(
+                            text = "Messages stay encrypted between you and ${peer.displayName}.",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+                }
+            }
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
+                OutlinedButton(
+                    onClick = {
+                        onDismiss()
+                        onVerifySafety()
+                    },
+                    modifier = Modifier
+                        .weight(1f)
+                        .height(48.dp)
+                        .testTag("peer_profile_verify_button")
+                ) {
+                    Text("Security Code")
+                }
+                Button(
+                    onClick = {
+                        onDismiss()
+                        onCall()
+                    },
+                    enabled = isOnline,
+                    modifier = Modifier
+                        .weight(1f)
+                        .height(48.dp)
+                        .testTag("peer_profile_call_button")
+                ) {
+                    Icon(Icons.Filled.Call, contentDescription = null, modifier = Modifier.size(18.dp))
+                    Spacer(Modifier.width(6.dp))
+                    Text("Voice Call")
+                }
+            }
+            Spacer(modifier = Modifier.height(14.dp))
+        }
+    }
+}
+
+fun friendlyTransportLabel(mode: String): String = when (mode) {
+    TransportMode.BLUETOOTH_MESH -> "Bluetooth"
+    TransportMode.WIFI_DIRECT -> "Wi-Fi Direct"
+    TransportMode.LAN_TCP -> "Same Wi-Fi"
+    TransportMode.MESH_HOP -> "Nearby Mesh"
+    TransportMode.WAN_UDP, TransportMode.WAN_TCP, TransportMode.RELAY_E2EE -> "Online"
+    else -> "Saved"
 }
 
 @Composable
@@ -148,9 +558,6 @@ fun E2eeStatusPill(
     }
 }
 
-/**
- * Deterministic 5x5 symmetric geometric cryptographic sigil rendered from a key fingerprint.
- */
 @Composable
 fun CryptographicSigil(
     fingerprint: String,
@@ -261,7 +668,7 @@ fun AnimatedRadarCanvas(
             )
         }
         Text(
-            text = if (isScanning) "$peerCount online" else "Paused",
+            text = if (isScanning) "$peerCount found" else "Paused",
             style = MaterialTheme.typography.labelSmall,
             color = MaterialTheme.colorScheme.onSurfaceVariant,
             modifier = Modifier
@@ -318,12 +725,16 @@ fun VoiceWaveformCanvas(
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun ConnectPeerSheet(
+    defaultDialCode: String,
     isConnecting: Boolean,
     onDismiss: () -> Unit,
-    onConnectInput: (String) -> Unit,
+    onConnectInput: (String, String) -> Unit,
     onRunLoopbackTest: () -> Unit
 ) {
-    var input by remember { mutableStateOf("") }
+    var modeIndex by remember { mutableIntStateOf(0) }
+    var dialCode by remember(defaultDialCode) { mutableStateOf(defaultDialCode.ifBlank { "+880" }) }
+    var phoneInput by remember { mutableStateOf("") }
+    var tokenInput by remember { mutableStateOf("") }
 
     ModalBottomSheet(
         onDismissRequest = onDismiss,
@@ -336,24 +747,63 @@ fun ConnectPeerSheet(
             verticalArrangement = Arrangement.spacedBy(14.dp)
         ) {
             Text(
-                text = "Find Friend or Connect Peer",
+                text = "Add a Friend",
                 style = MaterialTheme.typography.headlineSmall
             )
-            Text(
-                text = "Enter a friend's Phone Number (+880...) for zero-server lookup across cities, paste a cryndal://v2/... token, or enter IP:Port.",
-                style = MaterialTheme.typography.bodyMedium,
-                color = MaterialTheme.colorScheme.onSurfaceVariant
-            )
-            OutlinedTextField(
-                value = input,
-                onValueChange = { input = it },
-                label = { Text("Phone Number, Token, or IP:Port") },
-                placeholder = { Text("+8801712345678 or cryndal://v2/...") },
-                singleLine = true,
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .testTag("connect_peer_input")
-            )
+            SingleChoiceSegmentedButtonRow(modifier = Modifier.fillMaxWidth()) {
+                SegmentedButton(
+                    selected = modeIndex == 0,
+                    onClick = { modeIndex = 0 },
+                    shape = SegmentedButtonDefaults.itemShape(index = 0, count = 2),
+                    modifier = Modifier.testTag("connect_mode_phone")
+                ) {
+                    Text("Phone Number")
+                }
+                SegmentedButton(
+                    selected = modeIndex == 1,
+                    onClick = { modeIndex = 1 },
+                    shape = SegmentedButtonDefaults.itemShape(index = 1, count = 2),
+                    modifier = Modifier.testTag("connect_mode_token")
+                ) {
+                    Text("Invite Code / IP")
+                }
+            }
+
+            if (modeIndex == 0) {
+                Text(
+                    text = "Select your friend's country and type their phone number to connect directly.",
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+                PhoneNumberWithCountryField(
+                    phoneNumber = phoneInput,
+                    onPhoneNumberChange = { phoneInput = it },
+                    selectedDialCode = dialCode,
+                    onDialCodeSelected = { dialCode = it.dialCode },
+                    label = "Friend's Phone",
+                    placeholder = "1712345678",
+                    testTagPrefix = "connect_phone"
+                )
+            } else {
+                Text(
+                    text = "Paste a Cryndal invite link (cryndal://v2/...) or local IP:Port from your friend's screen.",
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+                OutlinedTextField(
+                    value = tokenInput,
+                    onValueChange = { tokenInput = it },
+                    label = { Text("Invite Code or IP:Port") },
+                    placeholder = { Text("cryndal://v2/... or 192.168.1.5:4242") },
+                    singleLine = true,
+                    shape = RoundedCornerShape(14.dp),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .testTag("connect_peer_input")
+                )
+            }
+
+            val activeInput = if (modeIndex == 0) phoneInput else tokenInput
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.spacedBy(12.dp)
@@ -366,17 +816,17 @@ fun ConnectPeerSheet(
                         .height(48.dp)
                         .testTag("loopback_test_button")
                 ) {
-                    Text("Loopback Test")
+                    Text("Self Test")
                 }
                 Button(
-                    onClick = { onConnectInput(input) },
-                    enabled = !isConnecting && input.isNotBlank(),
+                    onClick = { onConnectInput(activeInput, dialCode) },
+                    enabled = !isConnecting && activeInput.isNotBlank(),
                     modifier = Modifier
                         .weight(1f)
                         .height(48.dp)
                         .testTag("connect_submit_button")
                 ) {
-                    Text(if (isConnecting) "Handshaking..." else "Connect")
+                    Text(if (isConnecting) "Finding..." else "Add Friend")
                 }
             }
             Spacer(modifier = Modifier.height(16.dp))
@@ -411,11 +861,11 @@ fun SafetyVerifySheet(
                 modifier = Modifier.size(40.dp)
             )
             Text(
-                text = "Safety Number · $peerName",
+                text = "Security Code · $peerName",
                 style = MaterialTheme.typography.titleLarge
             )
             Text(
-                text = "Compare this SHA-256 ECDH fingerprint with $peerName in person or on call to confirm zero MITM tampering.",
+                text = "Compare this code with $peerName in person or on a call to make sure your chat is private.",
                 style = MaterialTheme.typography.bodyMedium,
                 color = MaterialTheme.colorScheme.onSurfaceVariant
             )
@@ -429,7 +879,7 @@ fun SafetyVerifySheet(
                 border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant)
             ) {
                 Text(
-                    text = fingerprint.ifEmpty { "Pending handshake" },
+                    text = fingerprint.ifEmpty { "Waiting for first connection" },
                     style = MaterialTheme.typography.labelMedium,
                     modifier = Modifier.padding(14.dp)
                 )
@@ -441,7 +891,7 @@ fun SafetyVerifySheet(
                     .height(48.dp)
                     .testTag("toggle_verify_peer_button")
             ) {
-                Text(if (isVerified) "Verified · Tap to Revoke" else "Mark Peer as Verified")
+                Text(if (isVerified) "Verified · Tap to Remove" else "Mark as Verified")
             }
             TextButton(
                 onClick = onDismiss,
@@ -486,7 +936,7 @@ fun IncomingCallBanner(
                     overflow = TextOverflow.Ellipsis
                 )
                 Text(
-                    text = "Incoming E2EE Voice Call",
+                    text = "Incoming Private Voice Call",
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.primary
                 )

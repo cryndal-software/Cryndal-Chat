@@ -103,7 +103,13 @@ class BluetoothMeshEngine(
         if (!hasPermissions()) return
         runCatching {
             bt.bondedDevices.orEmpty().forEach { device ->
-                addOrUpdateDevice(device, device.name ?: "Paired Bluetooth Device")
+                // Ignore headphones, speakers, smartwatches, and car kits; only seed phones/computers
+                val major = device.bluetoothClass?.majorDeviceClass
+                if (major == android.bluetooth.BluetoothClass.Device.Major.PHONE ||
+                    major == android.bluetooth.BluetoothClass.Device.Major.COMPUTER
+                ) {
+                    addOrUpdateDevice(device, device.name ?: "Paired Phone (${device.address.takeLast(5)})")
+                }
             }
         }
     }
@@ -151,6 +157,10 @@ class BluetoothMeshEngine(
             .addServiceData(BLE_SERVICE_UUID, nodeBytes)
             .build()
 
+        val scanResp = AdvertiseData.Builder()
+            .setIncludeDeviceName(true)
+            .build()
+
         val cb = object : AdvertiseCallback() {
             override fun onStartSuccess(settingsInEffect: AdvertiseSettings) {
                 Log.d(TAG, "BLE mesh advertising started")
@@ -160,7 +170,7 @@ class BluetoothMeshEngine(
             }
         }
         advertiseCallback = cb
-        runCatching { adv.startAdvertising(settings, data, cb) }
+        runCatching { adv.startAdvertising(settings, data, scanResp, cb) }
     }
 
     @SuppressLint("MissingPermission")
@@ -182,7 +192,7 @@ class BluetoothMeshEngine(
                 val svcBytes = result.scanRecord?.getServiceData(BLE_SERVICE_UUID)
                 val peerNodeId = svcBytes?.let { String(it, Charsets.UTF_8) } ?: device.address
                 if (peerNodeId == myNodeId) return
-                val label = result.scanRecord?.deviceName ?: device.name ?: "Cryndal BT Node"
+                val label = result.scanRecord?.deviceName ?: device.name ?: "Cryndal Nearby (${device.address.takeLast(5)})"
                 addOrUpdateDevice(device, label, peerNodeId)
             }
         }
@@ -216,9 +226,10 @@ class BluetoothMeshEngine(
     ): Result<Unit> {
         val bt = adapter ?: return Result.failure(IllegalStateException("Bluetooth unavailable"))
         if (!bt.isEnabled || !hasPermissions()) {
-            return Result.failure(IllegalStateException("Bluetooth disabled or permission missing"))
+            return Result.failure(IllegalStateException("Enable Bluetooth & grant permissions first"))
         }
         return runCatching {
+            if (bt.isDiscovering) bt.cancelDiscovery()
             val device = bt.getRemoteDevice(address)
             val socket: BluetoothSocket = device.createInsecureRfcommSocketToServiceRecord(RFCOMM_UUID)
             socket.connect()

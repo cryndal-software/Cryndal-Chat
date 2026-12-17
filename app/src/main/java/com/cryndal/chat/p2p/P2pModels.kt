@@ -78,7 +78,8 @@ object CryndalInviteToken {
         publicIp: String,
         publicUdpPort: Int,
         identityPubKeyB64: String,
-        relayPubHex: String
+        relayPubHex: String,
+        bio: String = ""
     ): String {
         val json = JSONObject().apply {
             put("id", nodeId)
@@ -92,6 +93,9 @@ object CryndalInviteToken {
             put("pub", identityPubKeyB64)
             if (relayPubHex.isNotEmpty()) {
                 put("rPub", relayPubHex)
+            }
+            if (bio.isNotEmpty()) {
+                put("bio", bio.take(120))
             }
         }.toString()
         val encoded = Base64.encodeToString(
@@ -109,7 +113,9 @@ object CryndalInviteToken {
         val publicIp: String?,
         val publicUdpPort: Int,
         val identityPubKeyB64: String?,
-        val relayPubHex: String?
+        val relayPubHex: String?,
+        val bio: String = "",
+        val avatarB64: String = ""
     )
 
     fun parse(input: String): ParsedInvite? {
@@ -130,7 +136,11 @@ object CryndalInviteToken {
                 val port = obj.optInt("port", 0)
                 val pubIp = obj.optString("pubIp").trim().takeIf { it.isNotEmpty() }
                 val pubPort = obj.optInt("pubPort", 0)
-                if ((host.isEmpty() || port <= 0) && (pubIp == null || pubPort <= 0)) return null
+                val idPub = obj.optString("pub").takeIf { it.isNotEmpty() }
+                val rPub = obj.optString("rPub").takeIf { it.isNotEmpty() }
+                val hasDirect = (host.isNotEmpty() && port > 0) || (pubIp != null && pubPort > 0)
+                val hasRelay = idPub != null && rPub != null
+                if (!hasDirect && !hasRelay) return null
                 ParsedInvite(
                     nodeId = obj.optString("id").takeIf { it.isNotEmpty() },
                     displayName = obj.optString("name").takeIf { it.isNotEmpty() },
@@ -138,8 +148,10 @@ object CryndalInviteToken {
                     port = port,
                     publicIp = pubIp,
                     publicUdpPort = pubPort,
-                    identityPubKeyB64 = obj.optString("pub").takeIf { it.isNotEmpty() },
-                    relayPubHex = obj.optString("rPub").takeIf { it.isNotEmpty() }
+                    identityPubKeyB64 = idPub,
+                    relayPubHex = rPub,
+                    bio = obj.optString("bio", ""),
+                    avatarB64 = obj.optString("ava", "")
                 )
             }.getOrNull()
         }

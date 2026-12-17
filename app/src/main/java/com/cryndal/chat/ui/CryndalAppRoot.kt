@@ -12,16 +12,17 @@ import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.safeDrawing
+import androidx.compose.foundation.layout.statusBars
 import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.ChatBubble
 import androidx.compose.material.icons.filled.Folder
+import androidx.compose.material.icons.filled.Person
 import androidx.compose.material.icons.filled.Radar
-import androidx.compose.material.icons.filled.Shield
 import androidx.compose.material.icons.outlined.ChatBubbleOutline
 import androidx.compose.material.icons.outlined.Folder
+import androidx.compose.material.icons.outlined.PersonOutline
 import androidx.compose.material.icons.outlined.Radar
-import androidx.compose.material.icons.outlined.Shield
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.NavigationBar
@@ -85,7 +86,11 @@ private data class NavTab(
 )
 
 @Composable
-fun CryndalAppRoot(viewModel: CryndalViewModel) {
+fun CryndalAppRoot(
+    viewModel: CryndalViewModel,
+    pendingOpenPeerId: String? = null,
+    onConsumedOpenPeerId: () -> Unit = {}
+) {
     val context = LocalContext.current
     val identity by viewModel.localIdentity.collectAsStateWithLifecycle()
     val peers by viewModel.peers.collectAsStateWithLifecycle()
@@ -116,7 +121,10 @@ fun CryndalAppRoot(viewModel: CryndalViewModel) {
             contentWindowInsets = WindowInsets(0, 0, 0, 0)
         ) { _ ->
             OnboardingScreen(
-                onInitialize = { alias, phone -> viewModel.initializeNode(alias, phone) }
+                onCompressAvatar = { uri -> viewModel.compressAvatarFromUri(context, uri) },
+                onInitialize = { name, phone, dialCode, bio, avatarB64 ->
+                    viewModel.initializeNode(name, phone, dialCode, bio, avatarB64)
+                }
             )
         }
         return
@@ -127,12 +135,21 @@ fun CryndalAppRoot(viewModel: CryndalViewModel) {
     val currentDestination = navBackStackEntry?.destination
     val isInDetailChat = currentDestination?.route?.startsWith("chat/") == true
 
+    LaunchedEffect(pendingOpenPeerId, currentIdentity.isInitialized) {
+        if (!pendingOpenPeerId.isNullOrBlank()) {
+            navController.navigate(CryndalRoutes.chatDetail(pendingOpenPeerId)) {
+                launchSingleTop = true
+            }
+            onConsumedOpenPeerId()
+        }
+    }
+
     val tabs = remember {
         listOf(
             NavTab(CryndalRoutes.CHATS, R.string.nav_chats, Icons.Filled.ChatBubble, Icons.Outlined.ChatBubbleOutline, "tab_chats"),
             NavTab(CryndalRoutes.RADAR, R.string.nav_radar, Icons.Filled.Radar, Icons.Outlined.Radar, "tab_radar"),
             NavTab(CryndalRoutes.VAULT, R.string.nav_vault, Icons.Filled.Folder, Icons.Outlined.Folder, "tab_vault"),
-            NavTab(CryndalRoutes.IDENTITY, R.string.nav_identity, Icons.Filled.Shield, Icons.Outlined.Shield, "tab_identity")
+            NavTab(CryndalRoutes.IDENTITY, R.string.nav_identity, Icons.Filled.Person, Icons.Outlined.PersonOutline, "tab_identity")
         )
     }
 
@@ -142,7 +159,8 @@ fun CryndalAppRoot(viewModel: CryndalViewModel) {
 
             Scaffold(
                 snackbarHost = { SnackbarHost(snackbarHostState) },
-                contentWindowInsets = WindowInsets.safeDrawing,
+                // Avoid double IME/navigation bar padding inside ChatScreen; ChatScreen manages its own composer insets cleanly
+                contentWindowInsets = if (isInDetailChat) WindowInsets.statusBars else WindowInsets.safeDrawing,
                 bottomBar = {
                     if (!useRail && !isInDetailChat) {
                         NavigationBar(
@@ -221,6 +239,7 @@ fun CryndalAppRoot(viewModel: CryndalViewModel) {
                                 peers = peers,
                                 connectedPeerIds = connectedPeerIds,
                                 nodeStatus = nodeStatus,
+                                notificationsEnabled = currentIdentity.notificationsEnabled,
                                 onOpenChat = { peerId ->
                                     navController.navigate(CryndalRoutes.chatDetail(peerId))
                                 },
@@ -275,8 +294,11 @@ fun CryndalAppRoot(viewModel: CryndalViewModel) {
                                 identity = currentIdentity,
                                 nodeStatus = nodeStatus,
                                 callLogs = callLogs,
-                                onUpdateAlias = { viewModel.updateDisplayName(it) },
-                                onUpdatePhone = { viewModel.updatePhoneNumber(it) },
+                                onCompressAvatar = { uri -> viewModel.compressAvatarFromUri(context, uri) },
+                                onSaveProfile = { name, bio, avatar -> viewModel.updateProfile(name, bio, avatar) },
+                                onUpdatePhone = { phone, dialCode -> viewModel.updatePhoneNumber(phone, dialCode) },
+                                onSetNotifications = { viewModel.setNotificationsEnabled(it) },
+                                onSetBackgroundService = { viewModel.setBackgroundServiceEnabled(it) },
                                 onSetAutoDiscovery = { viewModel.setAutoDiscovery(it) },
                                 onSetOfflineMesh = { viewModel.setOfflineMesh(it) },
                                 onSetWanRendezvous = { viewModel.setWanRendezvous(it) },
@@ -322,7 +344,6 @@ fun CryndalAppRoot(viewModel: CryndalViewModel) {
             }
         }
 
-        // Incoming ringing banner overlay with runtime mic permission check
         val incoming = callState as? CallState.IncomingRinging
         if (incoming != null) {
             val incomingMicLauncher = androidx.activity.compose.rememberLauncherForActivityResult(
@@ -331,7 +352,7 @@ fun CryndalAppRoot(viewModel: CryndalViewModel) {
                 if (granted) {
                     viewModel.acceptCall()
                 } else {
-                    viewModel.postFeedback("Microphone permission is required to answer voice calls.")
+                    viewModel.postFeedback("Microphone permission is needed to answer voice calls.")
                 }
             }
             Box(
@@ -357,7 +378,6 @@ fun CryndalAppRoot(viewModel: CryndalViewModel) {
             }
         }
 
-        // Fullscreen encrypted call overlay when outgoing or active
         AnimatedVisibility(
             visible = callState is CallState.OutgoingRinging || callState is CallState.Active,
             enter = fadeIn(),
@@ -377,10 +397,11 @@ fun CryndalAppRoot(viewModel: CryndalViewModel) {
 
         if (showConnectSheet) {
             ConnectPeerSheet(
+                defaultDialCode = currentIdentity.countryDialCode,
                 isConnecting = isConnecting,
                 onDismiss = { showConnectSheet = false },
-                onConnectInput = { input ->
-                    viewModel.connectUsingInput(input) { peerId ->
+                onConnectInput = { input, dialCode ->
+                    viewModel.connectUsingInput(input, dialCode) { peerId ->
                         showConnectSheet = false
                         navController.navigate(CryndalRoutes.chatDetail(peerId))
                     }

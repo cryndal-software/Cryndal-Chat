@@ -3,13 +3,17 @@ package com.cryndal.chat.ui
 import android.app.Application
 import android.content.Context
 import android.content.Intent
+import android.graphics.Bitmap
+import android.graphics.BitmapFactory
 import android.net.Uri
 import android.provider.OpenableColumns
+import android.util.Base64
 import androidx.core.content.FileProvider
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.cryndal.chat.CryndalApp
 import com.cryndal.chat.crypto.PhoneDirectoryCrypto
+import java.io.ByteArrayOutputStream
 import com.cryndal.chat.data.local.CallLogEntity
 import com.cryndal.chat.data.local.LocalNodeIdentity
 import com.cryndal.chat.data.local.MessageEntity
@@ -76,22 +80,40 @@ class CryndalViewModel(application: Application) : AndroidViewModel(application)
         _events.tryEmit(message)
     }
 
-    fun initializeNode(displayName: String, phoneNumber: String) {
+    fun initializeNode(
+        displayName: String,
+        phoneNumber: String,
+        countryDialCode: String,
+        bio: String,
+        avatarB64: String
+    ) {
         val trimmedName = displayName.trim()
         if (trimmedName.isEmpty()) {
-            _events.tryEmit("Enter a display alias to initialize your node.")
+            _events.tryEmit("Please enter your name.")
             return
         }
         val cleanPhone = if (phoneNumber.isNotBlank()) {
-            if (!PhoneDirectoryCrypto.isValidPhoneNumber(phoneNumber)) {
-                _events.tryEmit("Enter a valid phone number (with country code, e.g. +88017...) or leave blank.")
+            if (!PhoneDirectoryCrypto.isValidPhoneNumber(phoneNumber, countryDialCode)) {
+                _events.tryEmit("Please enter a valid phone number or leave it blank.")
                 return
             }
-            PhoneDirectoryCrypto.normalizePhoneNumber(phoneNumber)
+            PhoneDirectoryCrypto.normalizePhoneNumber(phoneNumber, countryDialCode)
         } else ""
 
         viewModelScope.launch {
-            repo.initializeNode(trimmedName, cleanPhone)
+            repo.initializeNode(trimmedName, cleanPhone, countryDialCode, bio.trim(), avatarB64)
+        }
+    }
+
+    fun updateProfile(displayName: String, bio: String, avatarB64: String) {
+        val trimmed = displayName.trim()
+        if (trimmed.isEmpty()) {
+            _events.tryEmit("Name cannot be empty")
+            return
+        }
+        viewModelScope.launch {
+            repo.updateProfile(trimmed, bio.trim(), avatarB64)
+            _events.tryEmit("Profile saved")
         }
     }
 
@@ -100,21 +122,23 @@ class CryndalViewModel(application: Application) : AndroidViewModel(application)
         if (trimmed.isEmpty()) return
         viewModelScope.launch {
             repo.updateDisplayName(trimmed)
-            _events.tryEmit("Node alias updated")
+            _events.tryEmit("Name updated")
         }
     }
 
-    fun updatePhoneNumber(phone: String) {
-        if (phone.isNotBlank() && !PhoneDirectoryCrypto.isValidPhoneNumber(phone)) {
-            _events.tryEmit("Invalid phone number format")
+    fun updatePhoneNumber(phone: String, countryDialCode: String) {
+        if (phone.isNotBlank() && !PhoneDirectoryCrypto.isValidPhoneNumber(phone, countryDialCode)) {
+            _events.tryEmit("Please enter a valid phone number")
             return
         }
-        val normalized = if (phone.isNotBlank()) PhoneDirectoryCrypto.normalizePhoneNumber(phone) else ""
+        val normalized = if (phone.isNotBlank()) {
+            PhoneDirectoryCrypto.normalizePhoneNumber(phone, countryDialCode)
+        } else ""
         viewModelScope.launch {
-            repo.updatePhoneNumber(normalized)
+            repo.updatePhoneNumber(normalized, countryDialCode)
             _events.tryEmit(
-                if (normalized.isNotEmpty()) "Phone handle $normalized linked to encrypted directory"
-                else "Phone handle removed"
+                if (normalized.isNotEmpty()) "Phone number $normalized saved"
+                else "Phone number removed"
             )
         }
     }
@@ -127,8 +151,8 @@ class CryndalViewModel(application: Application) : AndroidViewModel(application)
         viewModelScope.launch {
             repo.setWanRendezvous(enabled)
             _events.tryEmit(
-                if (enabled) "Cross-city STUN & Decentralized Relay enabled"
-                else "Switched to Offline / LAN-only mode"
+                if (enabled) "Internet friend lookup enabled"
+                else "Offline nearby-only mode enabled"
             )
         }
     }
@@ -137,15 +161,32 @@ class CryndalViewModel(application: Application) : AndroidViewModel(application)
         viewModelScope.launch {
             repo.setOfflineMesh(enabled)
             _events.tryEmit(
-                if (enabled) "Bluetooth & Wi-Fi Direct offline mesh enabled"
-                else "Offline Bluetooth/Wi-Fi Direct mesh paused"
+                if (enabled) "Nearby Bluetooth & Wi-Fi Direct enabled"
+                else "Nearby Bluetooth & Wi-Fi Direct paused"
+            )
+        }
+    }
+
+    fun setNotificationsEnabled(enabled: Boolean) {
+        viewModelScope.launch {
+            repo.setNotificationsEnabled(enabled)
+            _events.tryEmit(if (enabled) "Message notifications on" else "Message notifications muted")
+        }
+    }
+
+    fun setBackgroundServiceEnabled(enabled: Boolean) {
+        viewModelScope.launch {
+            repo.setBackgroundServiceEnabled(enabled)
+            _events.tryEmit(
+                if (enabled) "Background service kept active for instant delivery"
+                else "Background service paused"
             )
         }
     }
 
     fun onMeshPermissionsGranted() {
         repo.startOfflineMeshAfterPermissionGrant()
-        _events.tryEmit("Bluetooth & Wi-Fi Direct offline mesh active")
+        _events.tryEmit("Nearby Bluetooth & Wi-Fi Direct active")
     }
 
     fun setThemeMode(mode: ThemeMode) {
@@ -155,7 +196,7 @@ class CryndalViewModel(application: Application) : AndroidViewModel(application)
     fun rotateKeys() {
         viewModelScope.launch {
             repo.rotateKeys()
-            _events.tryEmit("ECDH P-256 identity keys rotated")
+            _events.tryEmit("Encryption keys refreshed")
         }
     }
 
@@ -163,27 +204,31 @@ class CryndalViewModel(application: Application) : AndroidViewModel(application)
         repo.refreshNetwork()
         repo.stopDiscovery()
         repo.startDiscovery()
-        _events.tryEmit("Scanning Bluetooth, Wi-Fi Direct, mDNS & STUN WAN...")
+        _events.tryEmit("Searching for nearby friends...")
     }
 
-    fun connectUsingInput(rawInput: String, onConnected: (String) -> Unit = {}) {
+    fun connectUsingInput(
+        rawInput: String,
+        countryDialCode: String = "+880",
+        onConnected: (String) -> Unit = {}
+    ) {
         val trimmed = rawInput.trim()
-        // If user entered a phone number, look up via zero-knowledge phone directory!
         val looksLikePhone = !trimmed.startsWith("cryndal://") &&
             !trimmed.contains(":") &&
             !trimmed.contains(".") &&
-            PhoneDirectoryCrypto.isValidPhoneNumber(trimmed)
+            PhoneDirectoryCrypto.isValidPhoneNumber(trimmed, countryDialCode)
 
         if (looksLikePhone) {
+            val normalizedPhone = PhoneDirectoryCrypto.normalizePhoneNumber(trimmed, countryDialCode)
             _isConnecting.value = true
-            repo.connectByPhoneNumber(trimmed) { result ->
+            repo.connectByPhoneNumber(normalizedPhone) { result ->
                 viewModelScope.launch {
                     _isConnecting.value = false
                     result.onSuccess { peerId ->
-                        _events.tryEmit("Connected via phone directory (E2EE)")
+                        _events.tryEmit("Friend added! Starting chat")
                         onConnected(peerId)
                     }.onFailure { err ->
-                        _events.tryEmit(err.localizedMessage ?: "Phone number not found")
+                        _events.tryEmit(err.localizedMessage ?: "No friend found for $normalizedPhone")
                     }
                 }
             }
@@ -192,7 +237,7 @@ class CryndalViewModel(application: Application) : AndroidViewModel(application)
 
         val parsed = CryndalInviteToken.parse(trimmed)
         if (parsed == null) {
-            _events.tryEmit("Enter a phone number (+880...), cryndal://v2/... token, or IP:Port")
+            _events.tryEmit("Enter a valid phone number, invite code, or IP:Port")
             return
         }
         _isConnecting.value = true
@@ -200,10 +245,10 @@ class CryndalViewModel(application: Application) : AndroidViewModel(application)
             viewModelScope.launch {
                 _isConnecting.value = false
                 result.onSuccess { peerId ->
-                    _events.tryEmit("E2EE tunnel established")
+                    _events.tryEmit("Connected! Starting chat")
                     onConnected(peerId)
                 }.onFailure { err ->
-                    _events.tryEmit("Connection failed: ${err.localizedMessage ?: "Unreachable"}")
+                    _events.tryEmit("Could not reach friend: ${err.localizedMessage ?: "Try again"}")
                 }
             }
         }
@@ -290,7 +335,7 @@ class CryndalViewModel(application: Application) : AndroidViewModel(application)
         val id = localIdentity.value ?: return null
         val status = nodeStatus.value
         val localHost = status.localAddresses.firstOrNull() ?: ""
-        if (status.tcpPort <= 0 && status.publicIp.isEmpty()) return null
+        if (status.tcpPort <= 0 && status.publicIp.isEmpty() && id.relayPubHex.isEmpty()) return null
         return CryndalInviteToken.encode(
             nodeId = id.nodeId,
             displayName = id.displayName,
@@ -299,8 +344,33 @@ class CryndalViewModel(application: Application) : AndroidViewModel(application)
             publicIp = status.publicIp,
             publicUdpPort = status.publicUdpPort,
             identityPubKeyB64 = id.publicKeyB64,
-            relayPubHex = id.relayPubHex
+            relayPubHex = id.relayPubHex,
+            bio = id.bio
         )
+    }
+
+    fun compressAvatarFromUri(context: Context, uri: Uri): String {
+        return runCatching {
+            val rawBitmap = context.contentResolver.openInputStream(uri)?.use { stream ->
+                BitmapFactory.decodeStream(stream)
+            } ?: return ""
+            val maxDim = 108
+            val scale = minOf(
+                maxDim.toFloat() / rawBitmap.width.coerceAtLeast(1),
+                maxDim.toFloat() / rawBitmap.height.coerceAtLeast(1),
+                1f
+            )
+            val targetW = (rawBitmap.width * scale).toInt().coerceAtLeast(1)
+            val targetH = (rawBitmap.height * scale).toInt().coerceAtLeast(1)
+            val scaled = if (targetW != rawBitmap.width || targetH != rawBitmap.height) {
+                Bitmap.createScaledBitmap(rawBitmap, targetW, targetH, true)
+            } else rawBitmap
+            val bos = ByteArrayOutputStream()
+            scaled.compress(Bitmap.CompressFormat.JPEG, 65, bos)
+            if (scaled !== rawBitmap) scaled.recycle()
+            rawBitmap.recycle()
+            Base64.encodeToString(bos.toByteArray(), Base64.NO_WRAP)
+        }.getOrDefault("")
     }
 
     fun markPeerRead(peerId: String) {

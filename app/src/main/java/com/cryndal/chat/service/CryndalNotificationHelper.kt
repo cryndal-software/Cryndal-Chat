@@ -1,4 +1,4 @@
-package com.example.service
+package com.cryndal.chat.service
 
 import android.Manifest
 import android.app.Notification
@@ -12,8 +12,8 @@ import android.os.Build
 import androidx.core.app.NotificationCompat
 import androidx.core.app.NotificationManagerCompat
 import androidx.core.content.ContextCompat
-import com.example.MainActivity
-import com.example.R
+import com.cryndal.chat.MainActivity
+import com.cryndal.chat.R
 
 object CryndalNotificationHelper {
 

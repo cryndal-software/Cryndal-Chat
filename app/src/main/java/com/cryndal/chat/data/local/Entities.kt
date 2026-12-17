@@ -17,6 +17,12 @@ object TransferStatus {
     const val FAILED = "FAILED"
 }
 
+object DeliveryStatus {
+    const val QUEUED = "QUEUED"
+    const val SENT_RELAY = "SENT_RELAY"
+    const val DELIVERED = "DELIVERED"
+}
+
 object TransportMode {
     const val LAN_TCP = "LAN_TCP"
     const val WIFI_DIRECT = "WIFI_DIRECT"
@@ -33,6 +39,8 @@ data class PeerEntity(
     @PrimaryKey val peerId: String,
     val displayName: String,
     val phoneNumber: String = "",
+    val bio: String = "",
+    val avatarB64: String = "",
     val identityPublicKey: String,
     val fingerprint: String,
     val lastIp: String = "",
@@ -69,6 +77,7 @@ data class MessageEntity(
     val fileSha256: String? = null,
     val fileProgress: Float = 0f,
     val transferStatus: String = TransferStatus.NONE,
+    val deliveryStatus: String = DeliveryStatus.DELIVERED,
     val isEncryptedVerified: Boolean = true,
     val timestamp: Long = System.currentTimeMillis()
 )
