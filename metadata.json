@@ -1,0 +1,6 @@
+{
+  "name": "Cryndal Chat",
+  "description": "Serverless peer-to-peer encrypted messaging, voice calling, and secure file sharing over direct local and mesh links.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
