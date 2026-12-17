@@ -44,7 +44,7 @@ It works without any central Cryndal backend servers—supporting **offline prox
 ## Architecture & Project Structure
 
 ```text
-app/src/main/java/com/example/
+app/src/main/java/com/cryndal/chat/
 ├── CryndalApp.kt                     # Application container & repository initialization
 ├── MainActivity.kt                   # Edge-to-edge Compose host & dynamic/brand theming
 ├── crypto/
@@ -105,6 +105,6 @@ app/src/main/java/com/example/
   ```
 - **Run JVM Cryptography & Protocol Unit Tests:**
   ```bash
-  ./gradlew :app:testDebugUnitTest --tests com.example.ExampleUnitTest
+  ./gradlew :app:testDebugUnitTest --tests com.cryndal.chat.ExampleUnitTest
   ```
   Unit tests cover ECDH P-256 + AES-256-GCM AAD verification, binary P2P frame/file-chunk serialization, BIP-340 Schnorr signing, RFC 5389 STUN response parsing, and `PhoneDirectoryCrypto` normalization & directory encryption.
