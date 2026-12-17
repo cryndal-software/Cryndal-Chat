@@ -10,6 +10,7 @@ import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.safeDrawing
 import androidx.compose.foundation.layout.size
@@ -36,6 +37,8 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalFocusManager
+import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.unit.dp
 import com.cryndal.chat.p2p.CallState
@@ -55,6 +58,9 @@ fun CallScreen(
     onToggleMute: () -> Unit,
     onToggleSpeaker: () -> Unit
 ) {
+    val keyboardController = LocalSoftwareKeyboardController.current
+    val focusManager = LocalFocusManager.current
+
     val peerName = when (callState) {
         is CallState.OutgoingRinging -> callState.peerName
         is CallState.IncomingRinging -> callState.peerName
@@ -64,6 +70,8 @@ fun CallScreen(
 
     var elapsedSeconds by remember(callState) { mutableLongStateOf(0L) }
     LaunchedEffect(callState) {
+        focusManager.clearFocus(force = true)
+        keyboardController?.hide()
         if (callState is CallState.Active) {
             while (true) {
                 elapsedSeconds = ((System.currentTimeMillis() - callState.startedAtMillis) / 1000L)
@@ -85,7 +93,8 @@ fun CallScreen(
                     )
                 )
             )
-            .windowInsetsPadding(WindowInsets.safeDrawing),
+            .windowInsetsPadding(WindowInsets.safeDrawing)
+            .imePadding(),
         contentAlignment = Alignment.Center
     ) {
         Column(

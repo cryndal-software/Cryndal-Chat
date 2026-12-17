@@ -22,6 +22,7 @@ import com.cryndal.chat.data.local.ThemeMode
 import com.cryndal.chat.p2p.CallState
 import com.cryndal.chat.p2p.CryndalInviteToken
 import com.cryndal.chat.p2p.DiscoveredPeer
+import com.cryndal.chat.p2p.DiscoveryTransport
 import com.cryndal.chat.p2p.NodeStatus
 import com.cryndal.chat.p2p.OutgoingFilePayload
 import kotlinx.coroutines.flow.MutableSharedFlow
@@ -32,6 +33,7 @@ import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
+import java.io.ByteArrayOutputStream
 import java.io.File
 
 class CryndalViewModel(application: Application) : AndroidViewModel(application) {
@@ -270,7 +272,7 @@ class CryndalViewModel(application: Application) : AndroidViewModel(application)
     }
 
     fun reconnectSavedPeer(peer: PeerEntity, onConnected: (String) -> Unit = {}) {
-        if (peer.bluetoothAddress.isNotEmpty() && peer.lastIp.isEmpty() && peer.publicIp.isEmpty()) {
+        if (peer.bluetoothAddress.isNotEmpty() && peer.lastIp.isEmpty() && peer.publicIp.isEmpty() && peer.relayPubHex.isEmpty()) {
             _isConnecting.value = true
             repo.connectDiscoveredPeer(
                 DiscoveredPeer(
@@ -279,7 +281,7 @@ class CryndalViewModel(application: Application) : AndroidViewModel(application)
                     displayName = peer.displayName,
                     host = peer.bluetoothAddress,
                     port = 0,
-                    transport = com.cryndal.chat.p2p.DiscoveryTransport.BLUETOOTH_MESH,
+                    transport = DiscoveryTransport.BLUETOOTH_MESH,
                     bluetoothAddress = peer.bluetoothAddress
                 )
             ) { result ->
@@ -303,7 +305,7 @@ class CryndalViewModel(application: Application) : AndroidViewModel(application)
             relayPubHex = peer.relayPubHex.takeIf { it.isNotEmpty() }
         )
         _isConnecting.value = true
-        repo.connectUsingInvite(invite) { result ->
+        repo.connectUsingInvite(invite, knownPhone = peer.phoneNumber) { result ->
             viewModelScope.launch {
                 _isConnecting.value = false
                 result.onSuccess { id ->

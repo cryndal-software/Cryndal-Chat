@@ -103,7 +103,6 @@ class BluetoothMeshEngine(
         if (!hasPermissions()) return
         runCatching {
             bt.bondedDevices.orEmpty().forEach { device ->
-                // Ignore headphones, speakers, smartwatches, and car kits; only seed phones/computers
                 val major = device.bluetoothClass?.majorDeviceClass
                 if (major == android.bluetooth.BluetoothClass.Device.Major.PHONE ||
                     major == android.bluetooth.BluetoothClass.Device.Major.COMPUTER

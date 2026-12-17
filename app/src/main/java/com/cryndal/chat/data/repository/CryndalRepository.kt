@@ -86,8 +86,11 @@ class CryndalRepository(
     fun connectDiscoveredPeer(peer: DiscoveredPeer, onResult: (Result<String>) -> Unit) =
         p2pManager.connectDiscoveredPeer(peer, onResult)
 
-    fun connectUsingInvite(invite: CryndalInviteToken.ParsedInvite, onResult: (Result<String>) -> Unit) =
-        p2pManager.connectUsingInvite(invite, onResult = onResult)
+    fun connectUsingInvite(
+        invite: CryndalInviteToken.ParsedInvite,
+        knownPhone: String = "",
+        onResult: (Result<String>) -> Unit
+    ) = p2pManager.connectUsingInvite(invite, knownPhone = knownPhone, onResult = onResult)
 
     fun connectToPeer(host: String, port: Int, onResult: (Result<String>) -> Unit) =
         p2pManager.connectToPeer(host, port, isLoopbackTest = false, onResult = onResult)

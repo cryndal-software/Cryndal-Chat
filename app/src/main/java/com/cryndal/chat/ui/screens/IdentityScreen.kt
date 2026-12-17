@@ -1,6 +1,10 @@
 package com.cryndal.chat.ui.screens
 
+import android.content.Context
+import android.content.Intent
 import android.net.Uri
+import android.os.PowerManager
+import android.provider.Settings
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.PickVisualMediaRequest
 import androidx.activity.result.contract.ActivityResultContracts
@@ -22,8 +26,10 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.BatterySaver
 import androidx.compose.material.icons.filled.CallMade
 import androidx.compose.material.icons.filled.CallReceived
+import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.DeleteForever
 import androidx.compose.material.icons.filled.Edit
 import androidx.compose.material.icons.filled.ExpandLess
@@ -47,14 +53,19 @@ import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.unit.dp
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import com.cryndal.chat.crypto.InternationalCountryCodes
 import com.cryndal.chat.data.local.CallLogEntity
 import com.cryndal.chat.data.local.LocalNodeIdentity
@@ -82,10 +93,31 @@ fun IdentityScreen(
     onRotateKeys: () -> Unit,
     onWipeAll: () -> Unit
 ) {
+    val context = LocalContext.current
+    val lifecycleOwner = LocalLifecycleOwner.current
+
     var showEditProfile by remember { mutableStateOf(false) }
     var showEditPhone by remember { mutableStateOf(false) }
     var showWipeConfirm by remember { mutableStateOf(false) }
     var showAdvanced by remember { mutableStateOf(false) }
+
+    fun checkIgnoringBattery(): Boolean {
+        val pm = context.getSystemService(Context.POWER_SERVICE) as? PowerManager
+        return runCatching {
+            pm?.isIgnoringBatteryOptimizations(context.packageName) == true
+        }.getOrDefault(false)
+    }
+
+    var isBatteryUnrestricted by remember { mutableStateOf(checkIgnoringBattery()) }
+    DisposableEffect(lifecycleOwner) {
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_RESUME) {
+                isBatteryUnrestricted = checkIgnoringBattery()
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
+    }
 
     val directPhotoPicker = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.PickVisualMedia()
@@ -207,7 +239,7 @@ fun IdentityScreen(
                 }
             }
 
-            // Simple Settings Toggles
+            // Simple Settings Toggles + OEM Background Exemption
             item {
                 Surface(
                     shape = RoundedCornerShape(20.dp),
@@ -234,6 +266,78 @@ fun IdentityScreen(
                             onCheckedChange = onSetBackgroundService,
                             tag = "background_service_switch"
                         )
+
+                        Surface(
+                            shape = RoundedCornerShape(14.dp),
+                            color = if (isBatteryUnrestricted) {
+                                MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.45f)
+                            } else {
+                                MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.75f)
+                            },
+                            border = BorderStroke(
+                                1.dp,
+                                MaterialTheme.colorScheme.primary.copy(alpha = if (isBatteryUnrestricted) 0.4f else 0.35f)
+                            )
+                        ) {
+                            Column(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(12.dp),
+                                verticalArrangement = Arrangement.spacedBy(8.dp)
+                            ) {
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(10.dp)
+                                ) {
+                                    Icon(
+                                        imageVector = if (isBatteryUnrestricted) Icons.Filled.CheckCircle else Icons.Filled.BatterySaver,
+                                        contentDescription = null,
+                                        tint = MaterialTheme.colorScheme.primary,
+                                        modifier = Modifier.size(20.dp)
+                                    )
+                                    Column(modifier = Modifier.weight(1f)) {
+                                        Text(
+                                            text = if (isBatteryUnrestricted) {
+                                                "Unrestricted Background Active"
+                                            } else {
+                                                "Fix Background Closing (Xiaomi / Oppo / Samsung)"
+                                            },
+                                            style = MaterialTheme.typography.titleSmall
+                                        )
+                                        Text(
+                                            text = if (isBatteryUnrestricted) {
+                                                "Battery optimization is off so calls & messages keep running in background."
+                                            } else {
+                                                "Some phone firmware stops background apps. Set Cryndal Chat to 'No restrictions / Don't optimize' for reliable calls & alerts."
+                                            },
+                                            style = MaterialTheme.typography.bodySmall,
+                                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                                        )
+                                    }
+                                }
+                                OutlinedButton(
+                                    onClick = {
+                                        val intent = Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS).apply {
+                                            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                                        }
+                                        runCatching { context.startActivity(intent) }.onFailure {
+                                            val appSettings = Intent(
+                                                Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
+                                                Uri.fromParts("package", context.packageName, null)
+                                            ).apply { addFlags(Intent.FLAG_ACTIVITY_NEW_TASK) }
+                                            runCatching { context.startActivity(appSettings) }
+                                        }
+                                    },
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .height(48.dp)
+                                        .testTag("battery_optimization_button")
+                                ) {
+                                    Text(if (isBatteryUnrestricted) "Battery Settings" else "Allow Unrestricted Background")
+                                }
+                            }
+                        }
+
                         SettingSwitchRow(
                             title = "Internet Friend Lookup",
                             subtitle = "Connect with friends in other cities & deliver offline messages",

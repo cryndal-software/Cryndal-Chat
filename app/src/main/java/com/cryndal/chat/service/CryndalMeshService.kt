@@ -1,11 +1,16 @@
 package com.cryndal.chat.service
 
+import android.app.AlarmManager
+import android.app.PendingIntent
 import android.app.Service
 import android.content.Context
 import android.content.Intent
 import android.content.pm.ServiceInfo
+import android.net.wifi.WifiManager
 import android.os.Build
 import android.os.IBinder
+import android.os.PowerManager
+import android.os.SystemClock
 import androidx.core.content.ContextCompat
 import com.cryndal.chat.CryndalApp
 import kotlinx.coroutines.CoroutineScope
@@ -18,13 +23,18 @@ import kotlinx.coroutines.launch
 
 /**
  * Foreground Service keeping Cryndal Chat's P2P listeners, Nostr relay subscriptions,
- * Bluetooth/Wi-Fi Direct offline mesh, and queued message outbox active in the background
- * so incoming messages and voice calls are never missed.
+ * Bluetooth/Wi-Fi Direct offline mesh, and queued message outbox active in the background.
+ * Includes WakeLock/WifiLock and OEM task-removal self-recovery so background mode
+ * stays alive reliably across Xiaomi/Oppo/Vivo/Samsung firmware.
  */
 class CryndalMeshService : Service() {
 
     private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private var statusJob: Job? = null
+    private var wakeLock: PowerManager.WakeLock? = null
+    private var wifiLock: WifiManager.WifiLock? = null
+    @Volatile
+    private var backgroundEnabled = true
 
     companion object {
         fun start(context: Context) {
@@ -60,10 +70,13 @@ class CryndalMeshService : Service() {
             startForeground(CryndalNotificationHelper.NOTIF_ID_SERVICE, initialNotif)
         }
 
+        acquireLocks()
+
         val app = application as CryndalApp
         serviceScope.launch {
             val id = app.preferences.nodeIdentityFlow.first()
-            if (id.isInitialized) {
+            backgroundEnabled = id.backgroundServiceEnabled
+            if (id.isInitialized && id.backgroundServiceEnabled) {
                 app.p2pManager.startNode(id)
             }
         }
@@ -90,9 +103,71 @@ class CryndalMeshService : Service() {
         return START_STICKY
     }
 
+    override fun onTaskRemoved(rootIntent: Intent?) {
+        if (backgroundEnabled) {
+            scheduleRestartAlarm()
+        }
+        super.onTaskRemoved(rootIntent)
+    }
+
     override fun onDestroy() {
+        releaseLocks()
         statusJob?.cancel()
         serviceScope.cancel()
         super.onDestroy()
+    }
+
+    private fun acquireLocks() {
+        runCatching {
+            val pm = getSystemService(Context.POWER_SERVICE) as PowerManager
+            wakeLock = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "cryndal:mesh_wakelock").apply {
+                setReferenceCounted(false)
+                acquire(6 * 60 * 60 * 1000L)
+            }
+        }
+        runCatching {
+            val wm = applicationContext.getSystemService(Context.WIFI_SERVICE) as WifiManager
+            @Suppress("DEPRECATION")
+            val mode = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                WifiManager.WIFI_MODE_FULL_LOW_LATENCY
+            } else {
+                WifiManager.WIFI_MODE_FULL_HIGH_PERF
+            }
+            wifiLock = wm.createWifiLock(mode, "cryndal:mesh_wifilock").apply {
+                setReferenceCounted(false)
+                acquire()
+            }
+        }
+    }
+
+    private fun releaseLocks() {
+        runCatching {
+            if (wakeLock?.isHeld == true) wakeLock?.release()
+        }
+        wakeLock = null
+        runCatching {
+            if (wifiLock?.isHeld == true) wifiLock?.release()
+        }
+        wifiLock = null
+    }
+
+    private fun scheduleRestartAlarm() {
+        runCatching {
+            val restartIntent = Intent(applicationContext, CryndalRestartReceiver::class.java).apply {
+                action = CryndalRestartReceiver.ACTION_RESTART_MESH
+            }
+            val pi = PendingIntent.getBroadcast(
+                applicationContext,
+                4042,
+                restartIntent,
+                PendingIntent.FLAG_ONE_SHOT or PendingIntent.FLAG_IMMUTABLE
+            )
+            val am = getSystemService(Context.ALARM_SERVICE) as AlarmManager
+            am.set(
+                AlarmManager.ELAPSED_REALTIME_WAKEUP,
+                SystemClock.elapsedRealtime() + 2500L,
+                pi
+            )
+        }
     }
 }

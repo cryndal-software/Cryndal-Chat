@@ -156,7 +156,6 @@ object CryndalInviteToken {
             }.getOrNull()
         }
 
-        // Direct host:port input (LAN or public IP:port)
         if (trimmed.contains(":")) {
             val parts = trimmed.split(":")
             if (parts.size == 2) {

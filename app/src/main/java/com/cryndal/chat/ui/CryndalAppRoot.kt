@@ -159,7 +159,6 @@ fun CryndalAppRoot(
 
             Scaffold(
                 snackbarHost = { SnackbarHost(snackbarHostState) },
-                // Avoid double IME/navigation bar padding inside ChatScreen; ChatScreen manages its own composer insets cleanly
                 contentWindowInsets = if (isInDetailChat) WindowInsets.statusBars else WindowInsets.safeDrawing,
                 bottomBar = {
                     if (!useRail && !isInDetailChat) {

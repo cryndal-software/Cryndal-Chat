@@ -186,10 +186,6 @@ class DecentralizedRendezvous(
 
     fun getRelayPubHex(): String = relayPubHex
 
-    /**
-     * Publishes an encrypted Node Card keyed by the user's normalized phone number hash
-     * so friends anywhere can look them up by phone number without any central server.
-     */
     fun publishPhoneDirectoryCard(
         phoneNumber: String,
         publicIp: String,
@@ -241,7 +237,6 @@ class DecentralizedRendezvous(
     suspend fun lookupPeerByPhoneNumber(rawPhone: String): CryndalInviteToken.ParsedInvite? {
         if (!PhoneDirectoryCrypto.isValidPhoneNumber(rawPhone)) return null
 
-        // If relay sockets haven't finished opening yet, wait briefly
         var waitedMs = 0L
         while (sockets.isEmpty() && waitedMs < 3500L) {
             PUBLIC_RELAYS.forEach { url ->
@@ -410,7 +405,6 @@ class DecentralizedRendezvous(
         val tagsJson = serializeTagsNip01(tags)
         val contentEscaped = escapeNip01Json(content)
 
-        // Exact NIP-01 canonical commitment: [0,<pubkey>,<created_at>,<kind>,<tags>,<content>]
         val serializedForId = "[0,$pubEscaped,$createdAt,$kind,$tagsJson,$contentEscaped]"
 
         val idBytes = MessageDigest.getInstance("SHA-256").digest(serializedForId.toByteArray(Charsets.UTF_8))
@@ -467,7 +461,6 @@ class DecentralizedRendezvous(
 
     private fun subscribeForMe(ws: WebSocket) {
         if (relayPubHex.length != 64) return
-        // Look back 7 days so offline messages sent earlier are picked up immediately
         val sinceStored = (System.currentTimeMillis() / 1000L) - (7L * 24L * 3600L)
         val filter = JSONObject().apply {
             put(
@@ -498,7 +491,6 @@ class DecentralizedRendezvous(
         val subId = arr.optString(1)
         val ev = arr.optJSONObject(2) ?: return
 
-        // Handle directory lookup responses
         val dirPending = pendingDirectoryLookups[subId]
         if (dirPending != null) {
             val (targetPhone, deferred) = dirPending

@@ -17,7 +17,6 @@ object PhoneDirectoryCrypto {
         if (trimmed.startsWith("+")) {
             val digits = trimmed.filter { it.isDigit() }
             if (digits.isEmpty()) return ""
-            // Strip redundant trunk '0' right after known country dial code (e.g. +880 017... -> +88017...)
             val matched = InternationalCountryCodes.all
                 .sortedByDescending { it.dialCode.length }
                 .firstOrNull { ("+$digits").startsWith(it.dialCode) }
