@@ -15,6 +15,7 @@
 
     <!-- Notifications for incoming messages, voice calls & persistent mesh service -->
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
+    <uses-permission android:name="android.permission.USE_FULL_SCREEN_INTENT" />
 
     <!-- Background Foreground Service so messages and calls are not missed -->
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
@@ -66,6 +67,8 @@
             android:name=".MainActivity"
             android:exported="true"
             android:launchMode="singleTop"
+            android:showWhenLocked="true"
+            android:turnScreenOn="true"
             android:windowSoftInputMode="adjustResize"
             android:theme="@style/Theme.CryndalChat">
             <intent-filter>
@@ -89,6 +92,10 @@
                 <action android:name="com.cryndal.chat.ACTION_RESTART_MESH" />
             </intent-filter>
         </receiver>
+
+        <receiver
+            android:name=".service.CryndalCallActionReceiver"
+            android:exported="false" />
 
         <provider
             android:name="androidx.core.content.FileProvider"

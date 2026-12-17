@@ -247,7 +247,7 @@ fun ChatScreen(
                     }
                     IconButton(
                         onClick = launchVoiceCall,
-                        enabled = isOnline,
+                        enabled = isOnline || canRelay,
                         modifier = Modifier.testTag("chat_call_button")
                     ) {
                         Icon(

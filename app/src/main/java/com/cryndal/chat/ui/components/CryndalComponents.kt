@@ -499,7 +499,7 @@ fun PeerProfileSheet(
                         onDismiss()
                         onCall()
                     },
-                    enabled = isOnline,
+                    enabled = isOnline || peer.relayPubHex.length == 64,
                     modifier = Modifier
                         .weight(1f)
                         .height(48.dp)

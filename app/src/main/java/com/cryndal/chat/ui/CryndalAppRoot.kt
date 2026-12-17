@@ -89,7 +89,9 @@ private data class NavTab(
 fun CryndalAppRoot(
     viewModel: CryndalViewModel,
     pendingOpenPeerId: String? = null,
-    onConsumedOpenPeerId: () -> Unit = {}
+    pendingOpenCall: Boolean = false,
+    onConsumedOpenPeerId: () -> Unit = {},
+    onConsumedOpenCall: () -> Unit = {}
 ) {
     val context = LocalContext.current
     val identity by viewModel.localIdentity.collectAsStateWithLifecycle()
@@ -134,6 +136,18 @@ fun CryndalAppRoot(
     val navBackStackEntry by navController.currentBackStackEntryAsState()
     val currentDestination = navBackStackEntry?.destination
     val isInDetailChat = currentDestination?.route?.startsWith("chat/") == true
+
+    var showFullScreenIncomingCall by remember { mutableStateOf(false) }
+
+    LaunchedEffect(pendingOpenCall, callState) {
+        if (pendingOpenCall && callState is CallState.IncomingRinging) {
+            showFullScreenIncomingCall = true
+            onConsumedOpenCall()
+        } else if (callState !is CallState.IncomingRinging) {
+            showFullScreenIncomingCall = false
+            if (pendingOpenCall) onConsumedOpenCall()
+        }
+    }
 
     LaunchedEffect(pendingOpenPeerId, currentIdentity.isInitialized) {
         if (!pendingOpenPeerId.isNullOrBlank()) {
@@ -343,17 +357,29 @@ fun CryndalAppRoot(
             }
         }
 
-        val incoming = callState as? CallState.IncomingRinging
-        if (incoming != null) {
-            val incomingMicLauncher = androidx.activity.compose.rememberLauncherForActivityResult(
-                contract = androidx.activity.result.contract.ActivityResultContracts.RequestPermission()
-            ) { granted ->
-                if (granted) {
-                    viewModel.acceptCall()
-                } else {
-                    viewModel.postFeedback("Microphone permission is needed to answer voice calls.")
-                }
+        val callMicLauncher = androidx.activity.compose.rememberLauncherForActivityResult(
+            contract = androidx.activity.result.contract.ActivityResultContracts.RequestPermission()
+        ) { granted ->
+            if (granted) {
+                viewModel.acceptCall()
+            } else {
+                viewModel.postFeedback("Microphone permission is needed to answer voice calls.")
             }
+        }
+        val acceptWithMicCheck = {
+            val hasMic = androidx.core.content.ContextCompat.checkSelfPermission(
+                context,
+                android.Manifest.permission.RECORD_AUDIO
+            ) == android.content.pm.PackageManager.PERMISSION_GRANTED
+            if (hasMic) {
+                viewModel.acceptCall()
+            } else {
+                callMicLauncher.launch(android.Manifest.permission.RECORD_AUDIO)
+            }
+        }
+
+        val incoming = callState as? CallState.IncomingRinging
+        if (incoming != null && !showFullScreenIncomingCall) {
             Box(
                 modifier = Modifier
                     .align(Alignment.TopCenter)
@@ -361,24 +387,16 @@ fun CryndalAppRoot(
             ) {
                 IncomingCallBanner(
                     callState = incoming,
-                    onAccept = {
-                        val hasMic = androidx.core.content.ContextCompat.checkSelfPermission(
-                            context,
-                            android.Manifest.permission.RECORD_AUDIO
-                        ) == android.content.pm.PackageManager.PERMISSION_GRANTED
-                        if (hasMic) {
-                            viewModel.acceptCall()
-                        } else {
-                            incomingMicLauncher.launch(android.Manifest.permission.RECORD_AUDIO)
-                        }
-                    },
+                    onAccept = acceptWithMicCheck,
                     onDecline = { viewModel.declineCall() }
                 )
             }
         }
 
         AnimatedVisibility(
-            visible = callState is CallState.OutgoingRinging || callState is CallState.Active,
+            visible = callState is CallState.OutgoingRinging ||
+                callState is CallState.Active ||
+                (callState is CallState.IncomingRinging && showFullScreenIncomingCall),
             enter = fadeIn(),
             exit = fadeOut()
         ) {
@@ -386,7 +404,7 @@ fun CryndalAppRoot(
                 callState = callState,
                 localAudioLevel = localAudioLevel,
                 remoteAudioLevel = remoteAudioLevel,
-                onAccept = { viewModel.acceptCall() },
+                onAccept = acceptWithMicCheck,
                 onDecline = { viewModel.declineCall() },
                 onEndCall = { viewModel.endCall() },
                 onToggleMute = { viewModel.toggleMute() },

@@ -34,7 +34,7 @@ import javax.crypto.SecretKey
 import javax.crypto.spec.SecretKeySpec
 
 data class RendezvousSignal(
-    val kind: String, // "BEACON", "PUNCH_REQ", "E2EE_TEXT"
+    val kind: String, // "BEACON", "PUNCH_REQ", "E2EE_TEXT", "E2EE_ACK", "CALL_INVITE", "CALL_ACCEPT", "CALL_DECLINE", "CALL_END"
     val senderNodeId: String,
     val senderName: String,
     val senderBio: String = "",
@@ -48,12 +48,13 @@ data class RendezvousSignal(
     val localTcpPort: Int,
     val messageId: String = "",
     val text: String = "",
+    val callId: String = "",
     val timestamp: Long = System.currentTimeMillis()
 )
 
 /**
- * Serverless cross-city rendezvous, phone-number zero-knowledge directory, & stored offline relay
- * using open public Nostr WebSocket relays.
+ * Serverless cross-city rendezvous, phone-number zero-knowledge directory,
+ * delivery receipts, call signaling, & stored offline relay using open public Nostr WebSocket relays.
  */
 class DecentralizedRendezvous(
     private val scope: CoroutineScope,
@@ -61,14 +62,18 @@ class DecentralizedRendezvous(
 ) {
     companion object {
         private const val TAG = "CryndalRendezvous"
-        private const val EVENT_KIND_STORED_MSG = 4242     // Stored by relays for offline pickup
+        private const val EVENT_KIND_STORED_MSG = 4242     // Legacy regular stored event
         private const val EVENT_KIND_SIGNAL = 24242        // Ephemeral fast punch signaling
-        private const val EVENT_KIND_REPLACEABLE = 30078   // NIP-78 directory card & beacon
+        private const val EVENT_KIND_REPLACEABLE = 30078   // NIP-78 directory card, beacon & per-msg stored delivery
+        private const val MAX_SEEN_EVENT_IDS = 4000
+
         private val PUBLIC_RELAYS = listOf(
-            "wss://relay.damus.io",
             "wss://nos.lol",
-            "wss://relay.primal.net",
-            "wss://relay.nostr.band"
+            "wss://relay.damus.io",
+            "wss://relay.snort.social",
+            "wss://offchain.pub",
+            "wss://nostr.mom",
+            "wss://relay.primal.net"
         )
 
         /**
@@ -109,14 +114,18 @@ class DecentralizedRendezvous(
     }
 
     private val client = OkHttpClient.Builder()
-        .pingInterval(25, TimeUnit.SECONDS)
+        .pingInterval(20, TimeUnit.SECONDS)
         .connectTimeout(8, TimeUnit.SECONDS)
         .readTimeout(0, TimeUnit.MILLISECONDS)
         .build()
 
     private val sockets = ConcurrentHashMap<String, WebSocket>()
+    private val connectingRelays = ConcurrentHashMap.newKeySet<String>()
     private val seenEventIds = ConcurrentHashMap.newKeySet<String>()
-    private val pendingDirectoryLookups = ConcurrentHashMap<String, Pair<String, CompletableDeferred<CryndalInviteToken.ParsedInvite?>>>()
+    private val seenEventOrder = ArrayDeque<String>()
+    private val pendingDirectoryLookups =
+        ConcurrentHashMap<String, Pair<String, CompletableDeferred<CryndalInviteToken.ParsedInvite?>>>()
+    private val pendingPublishAcks = ConcurrentHashMap<String, CompletableDeferred<Boolean>>()
 
     private var relaySecret32: ByteArray? = null
     private var relayPubHex: String = ""
@@ -163,11 +172,30 @@ class DecentralizedRendezvous(
         maintainJob = scope.launch(Dispatchers.IO) {
             while (isActive) {
                 PUBLIC_RELAYS.forEach { url ->
-                    if (!sockets.containsKey(url)) {
+                    if (!sockets.containsKey(url) && !connectingRelays.contains(url)) {
                         connectRelay(url)
                     }
                 }
-                delay(18_000)
+                delay(15_000)
+            }
+        }
+    }
+
+    /**
+     * Tears down potentially half-open WebSockets after Wi-Fi <-> Mobile Data / network transitions
+     * and immediately reconnects to all relays on the fresh network route.
+     */
+    fun forceReconnectRelays() {
+        if (relaySecret32 == null || relayPubHex.length != 64) return
+        scope.launch(Dispatchers.IO) {
+            val oldSockets = sockets.values.toList()
+            sockets.clear()
+            connectingRelays.clear()
+            _connectedRelayCount.value = 0
+            oldSockets.forEach { runCatching { it.cancel() } }
+            delay(250)
+            PUBLIC_RELAYS.forEach { url ->
+                connectRelay(url)
             }
         }
     }
@@ -231,16 +259,16 @@ class DecentralizedRendezvous(
             tags = tags,
             content = contentB64,
             sec = sec
-        )
+        ) != null
     }
 
     suspend fun lookupPeerByPhoneNumber(rawPhone: String): CryndalInviteToken.ParsedInvite? {
         if (!PhoneDirectoryCrypto.isValidPhoneNumber(rawPhone)) return null
 
         var waitedMs = 0L
-        while (sockets.isEmpty() && waitedMs < 3500L) {
+        while (sockets.isEmpty() && waitedMs < 4000L) {
             PUBLIC_RELAYS.forEach { url ->
-                if (!sockets.containsKey(url)) connectRelay(url)
+                if (!sockets.containsKey(url) && !connectingRelays.contains(url)) connectRelay(url)
             }
             delay(250)
             waitedMs += 250
@@ -272,7 +300,7 @@ class DecentralizedRendezvous(
 
         sockets.values.forEach { it.send(reqFrame) }
 
-        val result = withTimeoutOrNull(5000L) { deferred.await() }
+        val result = withTimeoutOrNull(5500L) { deferred.await() }
         pendingDirectoryLookups.remove(subId)
         val closeFrame = JSONArray().put("CLOSE").put(subId).toString()
         sockets.values.forEach { it.send(closeFrame) }
@@ -320,16 +348,26 @@ class DecentralizedRendezvous(
         )
     }
 
-    fun sendSealedTextMessage(
+    suspend fun sendSealedTextMessage(
         peerRelayPubHex: String,
         peerIdentityPubB64: String,
         messageId: String,
         text: String,
         timestamp: Long
     ): Boolean {
+        var waited = 0L
+        while (sockets.isEmpty() && waited < 3000L) {
+            PUBLIC_RELAYS.forEach { url ->
+                if (!sockets.containsKey(url) && !connectingRelays.contains(url)) connectRelay(url)
+            }
+            delay(250)
+            waited += 250
+        }
         if (sockets.isEmpty()) return false
-        return sendSealedEvent(
-            kind = EVENT_KIND_STORED_MSG,
+
+        // Use NIP-78 (30078) with unique `d` tag per messageId so EVERY public relay accepts & stores it reliably
+        val eventId = sendSealedEvent(
+            kind = EVENT_KIND_REPLACEABLE,
             peerRelayPubHex = peerRelayPubHex,
             peerIdentityPubB64 = peerIdentityPubB64,
             signalType = "E2EE_TEXT",
@@ -339,8 +377,66 @@ class DecentralizedRendezvous(
             localTcpPort = lastLocalTcpPort,
             messageId = messageId,
             text = text,
-            timestamp = timestamp
-        )
+            timestamp = timestamp,
+            extraTagD = "cryndal-msg:$messageId"
+        ) ?: return false
+
+        val ackDeferred = pendingPublishAcks[eventId]
+        val confirmed = if (ackDeferred != null) {
+            withTimeoutOrNull(2500L) { ackDeferred.await() } ?: true
+        } else {
+            true
+        }
+        pendingPublishAcks.remove(eventId)
+        return confirmed
+    }
+
+    fun sendDeliveryAck(
+        peerRelayPubHex: String,
+        peerIdentityPubB64: String,
+        messageId: String
+    ): Boolean {
+        if (sockets.isEmpty() || messageId.isBlank()) return false
+        return sendSealedEvent(
+            kind = EVENT_KIND_REPLACEABLE,
+            peerRelayPubHex = peerRelayPubHex,
+            peerIdentityPubB64 = peerIdentityPubB64,
+            signalType = "E2EE_ACK",
+            publicIp = lastPublicIp,
+            publicUdpPort = lastPublicUdpPort,
+            localIp = lastLocalIp,
+            localTcpPort = lastLocalTcpPort,
+            messageId = messageId,
+            timestamp = System.currentTimeMillis(),
+            extraTagD = "cryndal-ack:$messageId"
+        ) != null
+    }
+
+    fun sendCallSignal(
+        signalType: String, // "CALL_INVITE", "CALL_ACCEPT", "CALL_DECLINE", "CALL_END"
+        peerRelayPubHex: String,
+        peerIdentityPubB64: String,
+        callId: String,
+        publicIp: String,
+        publicUdpPort: Int,
+        localIp: String,
+        localTcpPort: Int
+    ): Boolean {
+        if (sockets.isEmpty()) return false
+        // Send via stored replaceable event so backgrounded/briefly disconnected phones pick it up immediately
+        return sendSealedEvent(
+            kind = EVENT_KIND_REPLACEABLE,
+            peerRelayPubHex = peerRelayPubHex,
+            peerIdentityPubB64 = peerIdentityPubB64,
+            signalType = signalType,
+            publicIp = publicIp,
+            publicUdpPort = publicUdpPort,
+            localIp = localIp,
+            localTcpPort = localTcpPort,
+            callId = callId,
+            timestamp = System.currentTimeMillis(),
+            extraTagD = "cryndal-call:$callId:$signalType"
+        ) != null
     }
 
     private fun sendSealedEvent(
@@ -354,14 +450,15 @@ class DecentralizedRendezvous(
         localTcpPort: Int,
         messageId: String = "",
         text: String = "",
+        callId: String = "",
         timestamp: Long = System.currentTimeMillis(),
         extraTagD: String? = null
-    ): Boolean {
-        val sec = relaySecret32 ?: return false
-        val priv = localIdentityPriv ?: return false
-        if (peerRelayPubHex.length != 64 || peerIdentityPubB64.isBlank()) return false
+    ): String? {
+        val sec = relaySecret32 ?: return null
+        val priv = localIdentityPriv ?: return null
+        if (peerRelayPubHex.length != 64 || peerIdentityPubB64.isBlank()) return null
 
-        val sharedKey = derivePairwiseRelayKey(priv, peerIdentityPubB64) ?: return false
+        val sharedKey = derivePairwiseRelayKey(priv, peerIdentityPubB64) ?: return null
 
         val innerJson = JSONObject().apply {
             put("k", signalType)
@@ -378,6 +475,7 @@ class DecentralizedRendezvous(
             put("locPort", localTcpPort)
             if (messageId.isNotEmpty()) put("msgId", messageId)
             if (text.isNotEmpty()) put("txt", text)
+            if (callId.isNotEmpty()) put("callId", callId)
             put("ts", timestamp)
         }.toString().toByteArray(Charsets.UTF_8)
 
@@ -399,7 +497,7 @@ class DecentralizedRendezvous(
         tags: List<List<String>>,
         content: String,
         sec: ByteArray
-    ): Boolean {
+    ): String? {
         val createdAt = System.currentTimeMillis() / 1000L
         val pubEscaped = escapeNip01Json(relayPubHex)
         val tagsJson = serializeTagsNip01(tags)
@@ -414,17 +512,25 @@ class DecentralizedRendezvous(
 
         val frame = """["EVENT",{"id":"$idHex","pubkey":$pubEscaped,"created_at":$createdAt,"kind":$kind,"tags":$tagsJson,"content":$contentEscaped,"sig":"$sigHex"}]"""
 
+        pendingPublishAcks[idHex] = CompletableDeferred()
+
         var sent = false
         sockets.values.forEach { ws ->
             if (ws.send(frame)) sent = true
         }
-        return sent
+        if (!sent) {
+            pendingPublishAcks.remove(idHex)
+            return null
+        }
+        return idHex
     }
 
     private fun connectRelay(url: String) {
+        if (!connectingRelays.add(url)) return
         val req = Request.Builder().url(url).build()
         client.newWebSocket(req, object : WebSocketListener() {
             override fun onOpen(webSocket: WebSocket, response: Response) {
+                connectingRelays.remove(url)
                 sockets[url] = webSocket
                 _connectedRelayCount.value = sockets.size
                 subscribeForMe(webSocket)
@@ -448,12 +554,14 @@ class DecentralizedRendezvous(
             }
 
             override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
-                sockets.remove(url)
+                connectingRelays.remove(url)
+                sockets.remove(url, webSocket)
                 _connectedRelayCount.value = sockets.size
             }
 
             override fun onClosed(webSocket: WebSocket, code: Int, reason: String) {
-                sockets.remove(url)
+                connectingRelays.remove(url)
+                sockets.remove(url, webSocket)
                 _connectedRelayCount.value = sockets.size
             }
         })
@@ -477,13 +585,28 @@ class DecentralizedRendezvous(
         ws.send(reqMsg)
     }
 
+    private fun recordSeenEvent(idHex: String): Boolean {
+        if (!seenEventIds.add(idHex)) return false
+        synchronized(seenEventOrder) {
+            seenEventOrder.addLast(idHex)
+            while (seenEventOrder.size > MAX_SEEN_EVENT_IDS) {
+                val oldest = seenEventOrder.removeFirstOrNull() ?: break
+                seenEventIds.remove(oldest)
+            }
+        }
+        return true
+    }
+
     private suspend fun handleRelayFrame(raw: String) {
         val arr = runCatching { JSONArray(raw) }.getOrNull() ?: return
         val frameType = arr.optString(0)
         if (frameType == "OK") {
+            val eventId = arr.optString(1)
             val accepted = arr.optBoolean(2, true)
-            if (!accepted) {
-                Log.w(TAG, "Relay rejected event ${arr.optString(1)}: ${arr.optString(3)}")
+            if (accepted) {
+                pendingPublishAcks[eventId]?.complete(true)
+            } else {
+                Log.w(TAG, "Relay rejected event $eventId: ${arr.optString(3)}")
             }
             return
         }
@@ -526,8 +649,7 @@ class DecentralizedRendezvous(
         }
 
         val idHex = ev.optString("id")
-        if (idHex.isEmpty() || !seenEventIds.add(idHex)) return
-        if (seenEventIds.size > 1000) seenEventIds.clear()
+        if (idHex.isEmpty() || !recordSeenEvent(idHex)) return
 
         val senderRelayPub = ev.optString("pubkey")
         if (senderRelayPub == relayPubHex) return
@@ -567,6 +689,7 @@ class DecentralizedRendezvous(
             localTcpPort = obj.optInt("locPort", 0),
             messageId = obj.optString("msgId"),
             text = obj.optString("txt"),
+            callId = obj.optString("callId"),
             timestamp = obj.optLong("ts", System.currentTimeMillis())
         )
         onSignalReceived(signal)
@@ -598,6 +721,7 @@ class DecentralizedRendezvous(
     fun stop() {
         maintainJob?.cancel()
         maintainJob = null
+        connectingRelays.clear()
         sockets.values.forEach { runCatching { it.close(1000, "shutdown") } }
         sockets.clear()
         _connectedRelayCount.value = 0

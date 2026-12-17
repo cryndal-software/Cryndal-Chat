@@ -44,6 +44,9 @@ interface MessageDao {
     @Query("SELECT * FROM messages WHERE fileId = :fileId LIMIT 1")
     suspend fun getMessageByFileId(fileId: String): MessageEntity?
 
+    @Query("SELECT * FROM messages WHERE id = :id LIMIT 1")
+    suspend fun getMessageById(id: String): MessageEntity?
+
     @Query("SELECT * FROM messages WHERE peerId = :peerId AND isOutgoing = 1 AND type = 'TEXT' AND deliveryStatus != 'DELIVERED' ORDER BY timestamp ASC")
     suspend fun getPendingMessagesForPeer(peerId: String): List<MessageEntity>
 
