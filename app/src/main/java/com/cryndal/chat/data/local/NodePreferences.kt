@@ -8,6 +8,7 @@ import androidx.datastore.preferences.core.booleanPreferencesKey
 import androidx.datastore.preferences.core.edit
 import androidx.datastore.preferences.core.stringPreferencesKey
 import androidx.datastore.preferences.preferencesDataStore
+import com.cryndal.chat.BuildConfig
 import com.cryndal.chat.crypto.CryndalCrypto
 import com.cryndal.chat.crypto.Secp256k1Schnorr
 import kotlinx.coroutines.flow.Flow
@@ -40,7 +41,8 @@ data class LocalNodeIdentity(
     val offlineMeshEnabled: Boolean,
     val notificationsEnabled: Boolean,
     val backgroundServiceEnabled: Boolean,
-    val themeMode: ThemeMode
+    val themeMode: ThemeMode,
+    val updateSource: String = BuildConfig.UPDATE_REPO
 )
 
 class NodePreferences(private val context: Context) {
@@ -61,6 +63,7 @@ class NodePreferences(private val context: Context) {
         val NOTIFICATIONS = booleanPreferencesKey("notifications_enabled")
         val BACKGROUND_SERVICE = booleanPreferencesKey("background_service_enabled")
         val THEME_MODE = stringPreferencesKey("theme_mode")
+        val UPDATE_SOURCE = stringPreferencesKey("update_source")
     }
 
     val nodeIdentityFlow: Flow<LocalNodeIdentity> = context.cryndalDataStore.data.map { prefs ->
@@ -93,7 +96,8 @@ class NodePreferences(private val context: Context) {
             backgroundServiceEnabled = prefs[Keys.BACKGROUND_SERVICE] ?: true,
             themeMode = runCatching {
                 ThemeMode.valueOf(prefs[Keys.THEME_MODE] ?: ThemeMode.DARK.name)
-            }.getOrDefault(ThemeMode.DARK)
+            }.getOrDefault(ThemeMode.DARK),
+            updateSource = (prefs[Keys.UPDATE_SOURCE] ?: "").ifBlank { BuildConfig.UPDATE_REPO }
         )
     }
 
@@ -191,6 +195,12 @@ class NodePreferences(private val context: Context) {
     suspend fun setThemeMode(mode: ThemeMode) {
         context.cryndalDataStore.edit { prefs ->
             prefs[Keys.THEME_MODE] = mode.name
+        }
+    }
+
+    suspend fun setUpdateSource(source: String) {
+        context.cryndalDataStore.edit { prefs ->
+            prefs[Keys.UPDATE_SOURCE] = source.trim()
         }
     }
 

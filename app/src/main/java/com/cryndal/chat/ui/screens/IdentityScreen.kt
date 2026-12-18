@@ -37,9 +37,11 @@ import androidx.compose.material.icons.filled.ExpandMore
 import androidx.compose.material.icons.filled.Key
 import androidx.compose.material.icons.filled.Phone
 import androidx.compose.material.icons.filled.Security
+import androidx.compose.material.icons.filled.SystemUpdate
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
@@ -66,6 +68,7 @@ import androidx.compose.ui.unit.dp
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
+import com.cryndal.chat.BuildConfig
 import com.cryndal.chat.crypto.InternationalCountryCodes
 import com.cryndal.chat.data.local.CallLogEntity
 import com.cryndal.chat.data.local.LocalNodeIdentity
@@ -75,12 +78,14 @@ import com.cryndal.chat.ui.components.CryptographicSigil
 import com.cryndal.chat.ui.components.PhoneNumberWithCountryField
 import com.cryndal.chat.ui.components.ProfileAvatarPicker
 import com.cryndal.chat.ui.components.formatRelativeTime
+import com.cryndal.chat.update.AppUpdateState
 
 @Composable
 fun IdentityScreen(
     identity: LocalNodeIdentity,
     nodeStatus: NodeStatus,
     callLogs: List<CallLogEntity>,
+    updateState: AppUpdateState = AppUpdateState.Idle,
     onCompressAvatar: (Uri) -> String,
     onSaveProfile: (displayName: String, bio: String, avatarB64: String) -> Unit,
     onUpdatePhone: (phone: String, dialCode: String) -> Unit,
@@ -90,6 +95,8 @@ fun IdentityScreen(
     onSetOfflineMesh: (Boolean) -> Unit,
     onSetWanRendezvous: (Boolean) -> Unit,
     onSetThemeMode: (ThemeMode) -> Unit,
+    onCheckForUpdates: () -> Unit = {},
+    onSaveUpdateSource: (String) -> Unit = {},
     onRotateKeys: () -> Unit,
     onWipeAll: () -> Unit
 ) {
@@ -98,6 +105,7 @@ fun IdentityScreen(
 
     var showEditProfile by remember { mutableStateOf(false) }
     var showEditPhone by remember { mutableStateOf(false) }
+    var showEditUpdateSource by remember { mutableStateOf(false) }
     var showWipeConfirm by remember { mutableStateOf(false) }
     var showAdvanced by remember { mutableStateOf(false) }
 
@@ -380,6 +388,64 @@ fun IdentityScreen(
                 }
             }
 
+            // In-App Updates Card
+            item {
+                Surface(
+                    shape = RoundedCornerShape(20.dp),
+                    color = MaterialTheme.colorScheme.surfaceContainerLow,
+                    border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant)
+                ) {
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(16.dp),
+                        verticalArrangement = Arrangement.spacedBy(10.dp)
+                    ) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(10.dp)
+                        ) {
+                            Icon(
+                                imageVector = Icons.Filled.SystemUpdate,
+                                contentDescription = null,
+                                tint = MaterialTheme.colorScheme.primary
+                            )
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text("App Updates", style = MaterialTheme.typography.titleSmall)
+                                Text(
+                                    text = "Current version: v${BuildConfig.VERSION_NAME}" +
+                                        if (identity.updateSource.isNotBlank()) " · ${identity.updateSource}" else "",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                            }
+                            IconButton(
+                                onClick = { showEditUpdateSource = true },
+                                modifier = Modifier.testTag("edit_update_repo_button")
+                            ) {
+                                Icon(Icons.Filled.Edit, contentDescription = "Configure update source")
+                            }
+                        }
+                        OutlinedButton(
+                            onClick = onCheckForUpdates,
+                            enabled = updateState !is AppUpdateState.Checking && updateState !is AppUpdateState.Downloading,
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .height(48.dp)
+                                .testTag("check_updates_button")
+                        ) {
+                            if (updateState is AppUpdateState.Checking) {
+                                CircularProgressIndicator(modifier = Modifier.size(18.dp), strokeWidth = 2.dp)
+                                Spacer(Modifier.size(8.dp))
+                                Text("Checking...")
+                            } else {
+                                Text("Check for Updates")
+                            }
+                        }
+                    }
+                }
+            }
+
             // Collapsible Advanced Security & Network Diagnostics
             item {
                 Surface(
@@ -655,6 +721,47 @@ fun IdentityScreen(
             },
             dismissButton = {
                 TextButton(onClick = { showEditPhone = false }) { Text("Cancel") }
+            }
+        )
+    }
+
+    if (showEditUpdateSource) {
+        var repoInput by remember { mutableStateOf(identity.updateSource) }
+        AlertDialog(
+            onDismissRequest = { showEditUpdateSource = false },
+            title = { Text("Update Repository") },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    Text(
+                        text = "Enter your GitHub repository (owner/repo) or a release manifest JSON URL. Cryndal checks for updates automatically on launch.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                    OutlinedTextField(
+                        value = repoInput,
+                        onValueChange = { repoInput = it },
+                        singleLine = true,
+                        label = { Text("GitHub owner/repo") },
+                        placeholder = { Text("username/Cryndal-Chat") },
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .testTag("update_repo_input")
+                    )
+                }
+            },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        onSaveUpdateSource(repoInput)
+                        showEditUpdateSource = false
+                    },
+                    modifier = Modifier.testTag("save_update_repo_button")
+                ) {
+                    Text("Save")
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { showEditUpdateSource = false }) { Text("Cancel") }
             }
         )
     }

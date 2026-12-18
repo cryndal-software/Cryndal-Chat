@@ -8,6 +8,7 @@ import com.cryndal.chat.p2p.DecentralizedRendezvous
 import com.cryndal.chat.p2p.P2pFraming
 import com.cryndal.chat.p2p.PacketType
 import com.cryndal.chat.p2p.StunClient
+import com.cryndal.chat.update.AppUpdateManager
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -187,5 +188,27 @@ class ExampleUnitTest {
             listOf(listOf("p", "deadbeef"), listOf("ecdh", "A/B+C=="))
         )
         assertEquals("""[["p","deadbeef"],["ecdh","A/B+C=="]]""", tagsSerialized)
+    }
+
+    @Test
+    fun app_update_version_comparison_and_repo_normalization() {
+        assertTrue(AppUpdateManager.compareVersions("v1.1", "1.0") > 0)
+        assertTrue(AppUpdateManager.compareVersions("1.10.0", "1.2.5") > 0)
+        assertTrue(AppUpdateManager.compareVersions("2.0", "1.9.9") > 0)
+        assertEquals(0, AppUpdateManager.compareVersions("v1.0.0", "1.0"))
+        assertTrue(AppUpdateManager.compareVersions("1.0", "1.2") < 0)
+
+        assertEquals(
+            "https://api.github.com/repos/cryndal/Cryndal-Chat/releases/latest",
+            AppUpdateManager.normalizeGitHubRepoOrUrl("cryndal/Cryndal-Chat")
+        )
+        assertEquals(
+            "https://api.github.com/repos/cryndal/Cryndal-Chat/releases/latest",
+            AppUpdateManager.normalizeGitHubRepoOrUrl("https://github.com/cryndal/Cryndal-Chat/")
+        )
+        assertEquals(
+            "https://example.com/update.json",
+            AppUpdateManager.normalizeGitHubRepoOrUrl("https://example.com/update.json")
+        )
     }
 }

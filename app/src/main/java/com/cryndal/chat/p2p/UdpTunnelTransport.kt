@@ -54,6 +54,8 @@ class UdpTunnelTransport(
         return localPort to stun
     }
 
+    fun rebindAndDiscoverStun(): Pair<Int, StunEndpoint?> = startAndDiscoverStun()
+
     fun refreshStun(): StunEndpoint? {
         val sock = socket ?: return null
         if (sock.isClosed) return null

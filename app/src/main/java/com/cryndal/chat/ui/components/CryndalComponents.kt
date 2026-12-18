@@ -28,22 +28,29 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.ArrowDropDown
 import androidx.compose.material.icons.filled.Call
 import androidx.compose.material.icons.filled.CallEnd
 import androidx.compose.material.icons.filled.CameraAlt
+import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.Info
 import androidx.compose.material.icons.filled.Lock
 import androidx.compose.material.icons.filled.Phone
 import androidx.compose.material.icons.filled.Search
+import androidx.compose.material.icons.filled.SystemUpdate
 import androidx.compose.material.icons.filled.VerifiedUser
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
+import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.OutlinedButton
@@ -55,6 +62,7 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
@@ -77,11 +85,15 @@ import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
+import com.cryndal.chat.BuildConfig
 import com.cryndal.chat.crypto.CountryDialCode
 import com.cryndal.chat.crypto.InternationalCountryCodes
 import com.cryndal.chat.data.local.PeerEntity
 import com.cryndal.chat.data.local.TransportMode
 import com.cryndal.chat.p2p.CallState
+import com.cryndal.chat.update.AppUpdateState
+import com.cryndal.chat.update.UpdateReleaseInfo
+import java.io.File
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
@@ -1001,6 +1013,248 @@ fun IncomingCallBanner(
             }
         }
     }
+}
+
+@Composable
+fun InAppUpdateDialog(
+    updateState: AppUpdateState,
+    onDownload: (UpdateReleaseInfo) -> Unit,
+    onInstall: (File) -> Unit,
+    onDismiss: () -> Unit
+) {
+    if (updateState is AppUpdateState.Idle) return
+
+    var autoTriggeredFilePath by remember { mutableStateOf<String?>(null) }
+    LaunchedEffect(updateState) {
+        if (updateState is AppUpdateState.ReadyToInstall &&
+            !updateState.needsInstallPermission &&
+            autoTriggeredFilePath != updateState.apkFile.absolutePath
+        ) {
+            autoTriggeredFilePath = updateState.apkFile.absolutePath
+            onInstall(updateState.apkFile)
+        }
+    }
+
+    AlertDialog(
+        onDismissRequest = {
+            if (updateState !is AppUpdateState.Downloading) onDismiss()
+        },
+        icon = {
+            when (updateState) {
+                is AppUpdateState.UpToDate, is AppUpdateState.ReadyToInstall -> Icon(
+                    imageVector = Icons.Filled.CheckCircle,
+                    contentDescription = null,
+                    tint = MaterialTheme.colorScheme.primary
+                )
+                else -> Icon(
+                    imageVector = Icons.Filled.SystemUpdate,
+                    contentDescription = null,
+                    tint = MaterialTheme.colorScheme.primary
+                )
+            }
+        },
+        title = {
+            val heading = when (updateState) {
+                is AppUpdateState.Checking -> "Checking for Updates"
+                is AppUpdateState.UpToDate -> "You're Up to Date"
+                is AppUpdateState.Available -> "Update Available · v${updateState.info.versionName}"
+                is AppUpdateState.Downloading -> "Downloading v${updateState.info.versionName}"
+                is AppUpdateState.ReadyToInstall -> "Ready to Install v${updateState.info.versionName}"
+                is AppUpdateState.Error -> "Update Check"
+                AppUpdateState.Idle -> ""
+            }
+            Text(text = heading, style = MaterialTheme.typography.titleLarge)
+        },
+        text = {
+            when (updateState) {
+                is AppUpdateState.Checking -> {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(vertical = 8.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(12.dp)
+                    ) {
+                        CircularProgressIndicator(modifier = Modifier.size(22.dp), strokeWidth = 2.5.dp)
+                        Text(
+                            text = "Checking latest release for Cryndal Chat v${BuildConfig.VERSION_NAME}...",
+                            style = MaterialTheme.typography.bodyMedium
+                        )
+                    }
+                }
+                is AppUpdateState.UpToDate -> {
+                    Text(
+                        text = "Cryndal Chat v${updateState.currentVersion} is the latest version installed.",
+                        style = MaterialTheme.typography.bodyMedium
+                    )
+                }
+                is AppUpdateState.Available -> {
+                    Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                        Text(
+                            text = "Current: v${BuildConfig.VERSION_NAME}  →  New: v${updateState.info.versionName}" +
+                                if (updateState.info.sizeBytes > 0) " (${formatFileSize(updateState.info.sizeBytes)})" else "",
+                            style = MaterialTheme.typography.labelLarge,
+                            color = MaterialTheme.colorScheme.primary
+                        )
+                        Text(
+                            text = "What's New:",
+                            style = MaterialTheme.typography.labelMedium,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                        Surface(
+                            shape = RoundedCornerShape(14.dp),
+                            color = MaterialTheme.colorScheme.surfaceContainerHigh,
+                            border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant)
+                        ) {
+                            Column(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .heightIn(min = 60.dp, max = 210.dp)
+                                    .verticalScroll(rememberScrollState())
+                                    .padding(12.dp)
+                            ) {
+                                Text(
+                                    text = updateState.info.changelog,
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurface
+                                )
+                            }
+                        }
+                    }
+                }
+                is AppUpdateState.Downloading -> {
+                    val percent = (updateState.progress * 100f).toInt().coerceIn(0, 100)
+                    Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                        if (updateState.totalBytes > 0L) {
+                            LinearProgressIndicator(
+                                progress = { updateState.progress },
+                                modifier = Modifier.fillMaxWidth()
+                            )
+                        } else {
+                            LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
+                        }
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween
+                        ) {
+                            Text(
+                                text = if (updateState.totalBytes > 0L) {
+                                    "${formatFileSize(updateState.downloadedBytes)} / ${formatFileSize(updateState.totalBytes)}"
+                                } else {
+                                    "${formatFileSize(updateState.downloadedBytes)} downloaded"
+                                },
+                                style = MaterialTheme.typography.labelMedium,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                            Text(
+                                text = if (updateState.totalBytes > 0L) "$percent%" else "Downloading...",
+                                style = MaterialTheme.typography.labelMedium,
+                                fontWeight = FontWeight.Bold,
+                                color = MaterialTheme.colorScheme.primary
+                            )
+                        }
+                        Text(
+                            text = "Installer will open inside this app as soon as the download completes.",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+                }
+                is AppUpdateState.ReadyToInstall -> {
+                    Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                        Text(
+                            text = "Update v${updateState.info.versionName} is downloaded and ready to install.",
+                            style = MaterialTheme.typography.bodyMedium
+                        )
+                        if (updateState.needsInstallPermission) {
+                            Surface(
+                                shape = RoundedCornerShape(12.dp),
+                                color = MaterialTheme.colorScheme.secondaryContainer
+                            ) {
+                                Text(
+                                    text = "Android needs permission to install updates from Cryndal Chat. Tap 'Allow & Install', enable it, then come back to complete installation.",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSecondaryContainer,
+                                    modifier = Modifier.padding(10.dp)
+                                )
+                            }
+                        }
+                    }
+                }
+                is AppUpdateState.Error -> {
+                    Text(
+                        text = updateState.message,
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = MaterialTheme.colorScheme.error
+                    )
+                }
+                AppUpdateState.Idle -> Unit
+            }
+        },
+        confirmButton = {
+            when (updateState) {
+                is AppUpdateState.Available -> {
+                    Button(
+                        onClick = { onDownload(updateState.info) },
+                        modifier = Modifier.testTag("update_download_button")
+                    ) {
+                        Text("Download & Install")
+                    }
+                }
+                is AppUpdateState.ReadyToInstall -> {
+                    Button(
+                        onClick = { onInstall(updateState.apkFile) },
+                        modifier = Modifier.testTag("update_install_now_button")
+                    ) {
+                        Text(if (updateState.needsInstallPermission) "Allow & Install" else "Install Now")
+                    }
+                }
+                is AppUpdateState.Error -> {
+                    val info = updateState.info
+                    if (info != null) {
+                        Button(
+                            onClick = { onDownload(info) },
+                            modifier = Modifier.testTag("update_retry_button")
+                        ) {
+                            Text("Retry Download")
+                        }
+                    } else {
+                        Button(onClick = onDismiss) { Text("OK") }
+                    }
+                }
+                is AppUpdateState.UpToDate -> {
+                    Button(onClick = onDismiss) { Text("OK") }
+                }
+                is AppUpdateState.Checking, is AppUpdateState.Downloading, AppUpdateState.Idle -> Unit
+            }
+        },
+        dismissButton = {
+            when (updateState) {
+                is AppUpdateState.Downloading -> {
+                    TextButton(
+                        onClick = onDismiss,
+                        modifier = Modifier.testTag("update_cancel_button")
+                    ) {
+                        Text("Cancel")
+                    }
+                }
+                is AppUpdateState.Available, is AppUpdateState.ReadyToInstall -> {
+                    TextButton(
+                        onClick = onDismiss,
+                        modifier = Modifier.testTag("update_later_button")
+                    ) {
+                        Text("Later")
+                    }
+                }
+                is AppUpdateState.Error -> {
+                    if (updateState.info != null) {
+                        TextButton(onClick = onDismiss) { Text("Close") }
+                    }
+                }
+                else -> Unit
+            }
+        }
+    )
 }
 
 fun formatRelativeTime(timestamp: Long): String {

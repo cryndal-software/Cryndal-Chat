@@ -43,6 +43,7 @@ import androidx.compose.material.icons.filled.Image
 import androidx.compose.material.icons.filled.Lock
 import androidx.compose.material.icons.filled.Schedule
 import androidx.compose.material.icons.filled.VerifiedUser
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.ExperimentalMaterial3Api
@@ -98,7 +99,10 @@ fun ChatScreen(
     messages: List<MessageEntity>,
     isOnline: Boolean,
     hasMeshNeighbors: Boolean,
+    isConnecting: Boolean = false,
+    relayConnected: Boolean = false,
     onBack: () -> Unit,
+    onChatOpened: () -> Unit = {},
     onSendMessage: (String) -> Unit,
     onSendFileUri: (android.net.Uri) -> Unit,
     onStartCall: () -> Unit,
@@ -121,6 +125,11 @@ fun ChatScreen(
     val canRelay = peer?.relayPubHex?.length == 64
 
     val activePeerId = peer?.peerId
+    LaunchedEffect(activePeerId) {
+        if (!activePeerId.isNullOrBlank()) {
+            onChatOpened()
+        }
+    }
     DisposableEffect(activePeerId) {
         CryndalNotificationHelper.activeChatPeerId = activePeerId
         onDispose {
@@ -284,34 +293,56 @@ fun ChatScreen(
                     .widthIn(max = 720.dp)
                     .fillMaxSize()
             ) {
-                if (!isOnline && peer != null && (peer.lastPort > 0 || peer.publicUdpPort > 0 || peer.relayPubHex.isNotEmpty() || peer.bluetoothAddress.isNotEmpty())) {
+                if (!isOnline && peer != null && (peer.lastPort > 0 || peer.publicUdpPort > 0 || peer.relayPubHex.isNotEmpty() || peer.bluetoothAddress.isNotEmpty() || peer.phoneNumber.isNotEmpty())) {
                     Surface(
-                        onClick = { onReconnectPeer(peer) },
+                        onClick = { if (!isConnecting) onReconnectPeer(peer) },
+                        enabled = !isConnecting,
                         color = MaterialTheme.colorScheme.secondaryContainer,
                         modifier = Modifier
                             .fillMaxWidth()
+                            .defaultMinSize(minHeight = 48.dp)
                             .testTag("reconnect_peer_banner")
                     ) {
                         Row(
-                            modifier = Modifier.padding(horizontal = 16.dp, vertical = 9.dp),
-                            horizontalArrangement = Arrangement.SpaceBetween,
+                            modifier = Modifier.padding(horizontal = 16.dp, vertical = 10.dp),
+                            horizontalArrangement = Arrangement.spacedBy(12.dp),
                             verticalAlignment = Alignment.CenterVertically
                         ) {
                             Text(
                                 text = when {
-                                    canMeshHop -> "Offline nearby mesh active · Tap to connect directly"
-                                    canRelay -> "Friend offline · Messages queue & deliver automatically"
+                                    isConnecting -> "Refreshing relay & checking direct P2P..."
+                                    canMeshHop -> "Nearby mesh ready · Tap to connect directly"
+                                    canRelay && relayConnected -> "Encrypted relay active · Tap to sync or try direct"
+                                    canRelay -> "Messages queue safely · Tap to connect"
                                     else -> "Friend offline · Tap to try reconnecting"
                                 },
                                 style = MaterialTheme.typography.bodySmall,
                                 color = MaterialTheme.colorScheme.onSecondaryContainer,
                                 modifier = Modifier.weight(1f)
                             )
-                            Text(
-                                text = "Connect",
-                                style = MaterialTheme.typography.labelLarge,
-                                color = MaterialTheme.colorScheme.primary
-                            )
+                            if (isConnecting) {
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                                ) {
+                                    CircularProgressIndicator(
+                                        modifier = Modifier.size(16.dp),
+                                        strokeWidth = 2.dp,
+                                        color = MaterialTheme.colorScheme.primary
+                                    )
+                                    Text(
+                                        text = "Connecting",
+                                        style = MaterialTheme.typography.labelLarge,
+                                        color = MaterialTheme.colorScheme.primary
+                                    )
+                                }
+                            } else {
+                                Text(
+                                    text = if (canRelay && relayConnected) "Sync" else "Connect",
+                                    style = MaterialTheme.typography.labelLarge,
+                                    color = MaterialTheme.colorScheme.primary
+                                )
+                            }
                         }
                     }
                 }

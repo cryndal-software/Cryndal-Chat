@@ -34,6 +34,7 @@ import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -46,6 +47,9 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.unit.dp
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.navigation.NavDestination.Companion.hierarchy
 import androidx.navigation.NavGraph.Companion.findStartDestination
@@ -58,6 +62,7 @@ import androidx.navigation.navArgument
 import com.cryndal.chat.R
 import com.cryndal.chat.p2p.CallState
 import com.cryndal.chat.ui.components.ConnectPeerSheet
+import com.cryndal.chat.ui.components.InAppUpdateDialog
 import com.cryndal.chat.ui.components.IncomingCallBanner
 import com.cryndal.chat.ui.screens.CallScreen
 import com.cryndal.chat.ui.screens.ChatScreen
@@ -105,6 +110,18 @@ fun CryndalAppRoot(
     val localAudioLevel by viewModel.localAudioLevel.collectAsStateWithLifecycle()
     val remoteAudioLevel by viewModel.remoteAudioLevel.collectAsStateWithLifecycle()
     val isConnecting by viewModel.isConnecting.collectAsStateWithLifecycle()
+    val updateState by viewModel.updateState.collectAsStateWithLifecycle()
+
+    val lifecycleOwner = LocalLifecycleOwner.current
+    DisposableEffect(lifecycleOwner) {
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_RESUME) {
+                viewModel.refreshUpdateInstallPermission()
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
+    }
 
     val snackbarHostState = remember { SnackbarHostState() }
     var showConnectSheet by remember { mutableStateOf(false) }
@@ -307,6 +324,7 @@ fun CryndalAppRoot(
                                 identity = currentIdentity,
                                 nodeStatus = nodeStatus,
                                 callLogs = callLogs,
+                                updateState = updateState,
                                 onCompressAvatar = { uri -> viewModel.compressAvatarFromUri(context, uri) },
                                 onSaveProfile = { name, bio, avatar -> viewModel.updateProfile(name, bio, avatar) },
                                 onUpdatePhone = { phone, dialCode -> viewModel.updatePhoneNumber(phone, dialCode) },
@@ -316,6 +334,8 @@ fun CryndalAppRoot(
                                 onSetOfflineMesh = { viewModel.setOfflineMesh(it) },
                                 onSetWanRendezvous = { viewModel.setWanRendezvous(it) },
                                 onSetThemeMode = { viewModel.setThemeMode(it) },
+                                onCheckForUpdates = { viewModel.checkForUpdatesManual() },
+                                onSaveUpdateSource = { viewModel.setUpdateSource(it) },
                                 onRotateKeys = { viewModel.rotateKeys() },
                                 onWipeAll = { viewModel.wipeAllData() }
                             )
@@ -339,7 +359,10 @@ fun CryndalAppRoot(
                                 messages = messages,
                                 isOnline = isOnline,
                                 hasMeshNeighbors = connectedPeerIds.isNotEmpty(),
+                                isConnecting = isConnecting,
+                                relayConnected = nodeStatus.relayCount > 0,
                                 onBack = { navController.popBackStack() },
+                                onChatOpened = { viewModel.onChatOpened(peerId) },
                                 onSendMessage = { text -> viewModel.sendMessage(peerId, text) },
                                 onSendFileUri = { uri -> viewModel.sendPickedFile(context, peerId, uri) },
                                 onStartCall = { viewModel.startVoiceCall(peerId) },
@@ -431,5 +454,12 @@ fun CryndalAppRoot(
                 }
             )
         }
+
+        InAppUpdateDialog(
+            updateState = updateState,
+            onDownload = { info -> viewModel.downloadUpdate(info) },
+            onInstall = { file -> viewModel.installUpdate(file) },
+            onDismiss = { viewModel.dismissUpdateDialog() }
+        )
     }
 }

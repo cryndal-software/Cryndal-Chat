@@ -29,6 +29,8 @@ import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.async
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -122,10 +124,15 @@ class P2pNodeManager(
     private val processedIncomingMsgIds = ConcurrentHashMap.newKeySet<String>()
     private val pendingDirectAcks = ConcurrentHashMap<String, CompletableDeferred<Unit>>()
     private val pendingRelayCallPeers = ConcurrentHashMap<String, RendezvousSignal>()
+    private val lastRelayRetryAt = ConcurrentHashMap<String, Long>()
     private val seenCallIds = ConcurrentHashMap.newKeySet<String>()
     private var networkCallback: ConnectivityManager.NetworkCallback? = null
     private var networkRefreshJob: Job? = null
     private var callTimeoutJob: Job? = null
+    @Volatile
+    private var lastNetworkSignature: String = ""
+    @Volatile
+    private var lastBeaconBroadcastAt: Long = 0L
 
     val udpTransport = UdpTunnelTransport(
         scope = scope,
@@ -239,49 +246,91 @@ class P2pNodeManager(
         if (networkCallback != null) return
         val cb = object : ConnectivityManager.NetworkCallback() {
             override fun onAvailable(network: Network) {
-                scheduleNetworkHandoffRefresh()
+                val sig = buildNetworkSignature(network, connectivityManager.getNetworkCapabilities(network))
+                if (sig != lastNetworkSignature) {
+                    lastNetworkSignature = sig
+                    scheduleNetworkHandoffRefresh(networkChanged = true)
+                }
+            }
+
+            override fun onCapabilitiesChanged(network: Network, caps: NetworkCapabilities) {
+                val sig = buildNetworkSignature(network, caps)
+                if (sig != lastNetworkSignature) {
+                    lastNetworkSignature = sig
+                    scheduleNetworkHandoffRefresh(networkChanged = true)
+                }
             }
 
             override fun onLost(network: Network) {
-                scheduleNetworkHandoffRefresh()
+                lastNetworkSignature = "lost:${network.networkHandle}"
+                scheduleNetworkHandoffRefresh(networkChanged = true)
             }
         }
-        val req = NetworkRequest.Builder()
-            .addCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
-            .build()
-        runCatching {
-            connectivityManager.registerNetworkCallback(req, cb)
+        val registeredDefault = runCatching {
+            connectivityManager.registerDefaultNetworkCallback(cb)
             networkCallback = cb
+            true
+        }.getOrDefault(false)
+        if (!registeredDefault) {
+            val req = NetworkRequest.Builder()
+                .addCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
+                .build()
+            runCatching {
+                connectivityManager.registerNetworkCallback(req, cb)
+                networkCallback = cb
+            }
         }
     }
 
-    private fun scheduleNetworkHandoffRefresh() {
+    private fun buildNetworkSignature(network: Network, caps: NetworkCapabilities?): String {
+        val transports = buildString {
+            if (caps?.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) == true) append("W")
+            if (caps?.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR) == true) append("C")
+            if (caps?.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET) == true) append("E")
+            if (caps?.hasTransport(NetworkCapabilities.TRANSPORT_VPN) == true) append("V")
+        }
+        return "${network.networkHandle}:$transports"
+    }
+
+    private fun evictStaleIpSessions() {
+        var evicted = false
+        sessions.values.toList().forEach { s ->
+            if (!s.isLoopbackEcho && (s.transportMode == TransportMode.LAN_TCP || s.transportMode == TransportMode.WAN_TCP || s.transportMode == TransportMode.WAN_UDP)) {
+                sessions.remove(s.peerId, s)
+                s.closeStream?.invoke()
+                evicted = true
+            }
+        }
+        udpSessionsByAddr.clear()
+        if (evicted) {
+            updateConnectedState()
+        }
+    }
+
+    private fun scheduleNetworkHandoffRefresh(networkChanged: Boolean = true) {
+        if (networkChanged) {
+            // Immediately close half-open IP sessions so queued sends do not vanish into dead buffers
+            evictStaleIpSessions()
+        }
         networkRefreshJob?.cancel()
         networkRefreshJob = scope.launch(Dispatchers.IO) {
-            delay(600)
+            delay(850)
             val id = currentIdentity ?: return@launch
             if (!id.isInitialized) return@launch
 
             val newLocalIps = enumerateLocalIpv4Addresses()
-            val prevLocalIps = _nodeStatus.value.localAddresses
-            if (newLocalIps != prevLocalIps) {
-                // Evict stale IP sockets immediately so outbound traffic won't vanish into half-open Wi-Fi buffers
-                sessions.values.toList().forEach { s ->
-                    if (!s.isLoopbackEcho && (s.transportMode == TransportMode.LAN_TCP || s.transportMode == TransportMode.WAN_TCP || s.transportMode == TransportMode.WAN_UDP)) {
-                        sessions.remove(s.peerId, s)
-                        s.closeStream?.invoke()
-                    }
-                }
-                updateConnectedState()
-                _nodeStatus.update { it.copy(localAddresses = newLocalIps) }
-                val port = _nodeStatus.value.tcpPort
-                if (port > 0) {
-                    unregisterNsd()
-                    registerNsd(id, port)
+            _nodeStatus.update { it.copy(localAddresses = newLocalIps) }
+            val port = _nodeStatus.value.tcpPort
+            if (port > 0) {
+                unregisterNsd()
+                registerNsd(id, port)
+                if (id.autoDiscovery) {
+                    stopDiscovery()
+                    startDiscovery()
                 }
             }
 
-            val stun = udpTransport.refreshStun()
+            val (_, stun) = udpTransport.rebindAndDiscoverStun()
             if (stun != null) {
                 _nodeStatus.update {
                     it.copy(
@@ -301,8 +350,21 @@ class P2pNodeManager(
                 )
                 rendezvous.forceReconnectRelays()
                 publishPhoneCardIfConfigured()
+                rendezvous.ensureConnectedNow(waitMs = 3500L)
+                rendezvous.pollStoredEventsNow()
             }
-            flushAllQueuedMessages()
+            flushAllQueuedMessages(forceRetryUnacked = true)
+
+            // Secondary stabilization pass for slower Cellular / dual-SIM handoffs
+            delay(2800)
+            if (id.wanRendezvousEnabled) {
+                if (rendezvous.connectedRelayCount.value == 0) {
+                    rendezvous.forceReconnectRelays()
+                    rendezvous.ensureConnectedNow(waitMs = 3000L)
+                }
+                rendezvous.pollStoredEventsNow()
+            }
+            flushAllQueuedMessages(forceRetryUnacked = true)
         }
     }
 
@@ -455,10 +517,14 @@ class P2pNodeManager(
         wanMaintainJob?.cancel()
         wanMaintainJob = scope.launch(Dispatchers.IO) {
             while (isActive) {
-                delay(15_000)
+                delay(7_000)
                 val id = currentIdentity ?: continue
-                flushAllQueuedMessages()
+                flushAllQueuedMessages(forceRetryUnacked = false)
                 if (!id.wanRendezvousEnabled) continue
+                val now = System.currentTimeMillis()
+                if (now - lastBeaconBroadcastAt < 55_000L) continue
+                lastBeaconBroadcastAt = now
+
                 val st = _nodeStatus.value
                 rendezvous.updateNetworkSnapshot(
                     publicIp = st.publicIp,
@@ -491,25 +557,18 @@ class P2pNodeManager(
     }
 
     fun refreshNetworkDiagnostics() {
+        scheduleNetworkHandoffRefresh(networkChanged = false)
         scope.launch(Dispatchers.IO) {
-            val localIps = enumerateLocalIpv4Addresses()
-            val stun = udpTransport.refreshStun()
-            val tcpPort = _nodeStatus.value.tcpPort
-            val mapped = if (localIps.isNotEmpty() && tcpPort > 0) {
-                UpnpPortMapper.tryMapPort(localIps.first(), tcpPort, "TCP")
-            } else null
-
-            _nodeStatus.update { cur ->
-                cur.copy(
-                    localAddresses = localIps,
-                    publicIp = stun?.publicIp ?: cur.publicIp,
-                    publicUdpPort = stun?.publicPort ?: cur.publicUdpPort,
-                    natType = stun?.natType ?: cur.natType,
-                    upnpMappedPort = mapped ?: cur.upnpMappedPort
-                )
-            }
             startOfflineMeshAfterPermissionGrant()
-            publishPhoneCardIfConfigured()
+        }
+    }
+
+    fun onChatOpened(peerId: String) {
+        scope.launch(Dispatchers.IO) {
+            if (currentIdentity?.wanRendezvousEnabled == true) {
+                rendezvous.pollStoredEventsNow()
+            }
+            flushQueuedMessages(peerId, forceRetryUnacked = true)
         }
     }
 
@@ -751,6 +810,144 @@ class P2pNodeManager(
                 onResult(Result.success(peerId))
             }.onFailure {
                 onResult(Result.failure(it))
+            }
+        }
+    }
+
+    fun reconnectSavedPeerNow(peer: PeerEntity, onResult: (Result<String>) -> Unit = {}) {
+        val identity = currentIdentity ?: run {
+            onResult(Result.failure(IllegalStateException("Profile not ready")))
+            return
+        }
+        scope.launch(Dispatchers.IO) {
+            // Fast path if Bluetooth-only peer with no IP/Relay handles
+            if (peer.bluetoothAddress.isNotEmpty() && peer.lastIp.isEmpty() && peer.publicIp.isEmpty() && peer.relayPubHex.isEmpty()) {
+                bluetoothMesh.connectOutbound(peer.bluetoothAddress) { input, out, closeFn ->
+                    val peerId = performStreamHandshake(
+                        remoteHost = peer.bluetoothAddress,
+                        remotePort = 0,
+                        input = input,
+                        out = out,
+                        closeFn = closeFn,
+                        identity = identity,
+                        isLoopbackClient = false,
+                        isLoopbackServerEcho = false,
+                        transportMode = TransportMode.BLUETOOTH_MESH,
+                        bluetoothAddress = peer.bluetoothAddress
+                    )
+                    onResult(Result.success("Connected via Bluetooth!"))
+                }.onFailure { err ->
+                    onResult(Result.failure(err))
+                }
+                return@launch
+            }
+
+            // Always ensure relays + STUN + pending messages are refreshed cleanly
+            if (identity.wanRendezvousEnabled) {
+                if (rendezvous.connectedRelayCount.value == 0) {
+                    rendezvous.forceReconnectRelays()
+                    rendezvous.ensureConnectedNow(waitMs = 3000L)
+                }
+                rendezvous.pollStoredEventsNow()
+            }
+
+            val updatedInvite = if (peer.phoneNumber.isNotBlank() && identity.wanRendezvousEnabled) {
+                rendezvous.lookupPeerByPhoneNumber(peer.phoneNumber)
+            } else null
+
+            val host = updatedInvite?.host?.ifEmpty { peer.lastIp } ?: peer.lastIp
+            val port = updatedInvite?.port?.takeIf { it > 0 } ?: peer.lastPort
+            val pubIp = updatedInvite?.publicIp?.ifEmpty { peer.publicIp } ?: peer.publicIp
+            val pubUdp = updatedInvite?.publicUdpPort?.takeIf { it > 0 } ?: peer.publicUdpPort
+            val relayPub = updatedInvite?.relayPubHex?.ifEmpty { peer.relayPubHex } ?: peer.relayPubHex
+            val idPub = updatedInvite?.identityPubKeyB64?.ifEmpty { peer.identityPublicKey } ?: peer.identityPublicKey
+
+            val st = _nodeStatus.value
+            if (relayPub.length == 64 && idPub.isNotEmpty() && identity.wanRendezvousEnabled) {
+                rendezvous.sendPunchRequest(
+                    peerRelayPubHex = relayPub,
+                    peerIdentityPubB64 = idPub,
+                    publicIp = st.publicIp,
+                    publicUdpPort = st.publicUdpPort,
+                    localIp = st.localAddresses.firstOrNull().orEmpty(),
+                    localTcpPort = st.tcpPort
+                )
+            }
+
+            // Try LAN TCP, WAN TCP, and UDP punch concurrently (bounded ~3.2s instead of 14s serial)
+            val directConnected = coroutineScope {
+                val lanJob = if (host.isNotEmpty() && port > 0) {
+                    async {
+                        runCatching {
+                            val socket = Socket()
+                            socket.connect(InetSocketAddress(host, port), 1800)
+                            performStreamHandshake(
+                                remoteHost = host,
+                                remotePort = port,
+                                input = DataInputStream(socket.getInputStream()),
+                                out = DataOutputStream(socket.getOutputStream()),
+                                closeFn = { runCatching { socket.close() } },
+                                identity = identity,
+                                isLoopbackClient = false,
+                                isLoopbackServerEcho = false,
+                                transportMode = TransportMode.LAN_TCP,
+                                knownRelayPub = relayPub,
+                                knownPhone = peer.phoneNumber
+                            )
+                        }.isSuccess
+                    }
+                } else null
+
+                val wanTcpJob = if (pubIp.isNotEmpty() && port > 0 && pubIp != host) {
+                    async {
+                        runCatching {
+                            val socket = Socket()
+                            socket.connect(InetSocketAddress(pubIp, port), 1800)
+                            performStreamHandshake(
+                                remoteHost = pubIp,
+                                remotePort = port,
+                                input = DataInputStream(socket.getInputStream()),
+                                out = DataOutputStream(socket.getOutputStream()),
+                                closeFn = { runCatching { socket.close() } },
+                                identity = identity,
+                                isLoopbackClient = false,
+                                isLoopbackServerEcho = false,
+                                transportMode = TransportMode.WAN_TCP,
+                                knownRelayPub = relayPub,
+                                knownPhone = peer.phoneNumber
+                            )
+                        }.isSuccess
+                    }
+                } else null
+
+                val udpJob = if (pubIp.isNotEmpty() && pubUdp > 0) {
+                    async {
+                        val punched = udpTransport.punchHole(pubIp, pubUdp, timeoutMs = 2800L)
+                        if (punched != null) {
+                            performUdpHandshake(
+                                remoteAddr = punched,
+                                identity = identity,
+                                knownRelayPub = relayPub,
+                                knownPhone = peer.phoneNumber
+                            ).isSuccess
+                        } else false
+                    }
+                } else null
+
+                val l = lanJob?.await() ?: false
+                val w = wanTcpJob?.await() ?: false
+                val u = udpJob?.await() ?: false
+                l || w || u || sessions.containsKey(peer.peerId)
+            }
+
+            flushQueuedMessages(peer.peerId, forceRetryUnacked = true)
+
+            if (directConnected || sessions.containsKey(peer.peerId)) {
+                onResult(Result.success("Connected directly!"))
+            } else if (identity.wanRendezvousEnabled && rendezvous.connectedRelayCount.value > 0 && relayPub.length == 64) {
+                onResult(Result.success("Relay active · Messages synced"))
+            } else {
+                onResult(Result.failure(IllegalStateException("No connection available. Check Wi-Fi or Mobile Data.")))
             }
         }
     }
@@ -1010,7 +1207,7 @@ class P2pNodeManager(
             put("udpPort", st.udpPort)
             put("pubIp", st.publicIp)
             put("pubUdpPort", st.publicUdpPort)
-            put("relayPub", identity.relayPubHex)
+            put("relayPub", identity.relayPubHex.ifEmpty { rendezvous.getRelayPubHex() })
             put("loopback", isLoopbackClient)
         }.toString().toByteArray(Charsets.UTF_8)
 
@@ -1121,7 +1318,7 @@ class P2pNodeManager(
             put("udpPort", st.publicUdpPort.takeIf { it > 0 } ?: st.udpPort)
             put("pubIp", st.publicIp)
             put("pubUdpPort", st.publicUdpPort)
-            put("relayPub", identity.relayPubHex)
+            put("relayPub", identity.relayPubHex.ifEmpty { rendezvous.getRelayPubHex() })
             put("loopback", false)
         }.toString().toByteArray(Charsets.UTF_8)
 
@@ -1164,7 +1361,7 @@ class P2pNodeManager(
                     put("udpPort", st.publicUdpPort.takeIf { it > 0 } ?: st.udpPort)
                     put("pubIp", st.publicIp)
                     put("pubUdpPort", st.publicUdpPort)
-                    put("relayPub", identity.relayPubHex)
+                    put("relayPub", identity.relayPubHex.ifEmpty { rendezvous.getRelayPubHex() })
                     put("loopback", false)
                 }.toString().toByteArray(Charsets.UTF_8)
                 udpTransport.sendReliableFrame(remoteAddr, PacketType.HELLO, replyHello)
@@ -1968,22 +2165,41 @@ class P2pNodeManager(
         }
     }
 
-    private suspend fun flushAllQueuedMessages() {
-        val pendingPeers = runCatching {
-            messageDao.getAllQueuedMessages().map { it.peerId }.distinct()
+    private suspend fun flushAllQueuedMessages(forceRetryUnacked: Boolean = false) {
+        val queuedIds = runCatching {
+            messageDao.getAllQueuedMessages().map { it.peerId }
         }.getOrDefault(emptyList())
-        pendingPeers.forEach { peerId ->
-            flushQueuedMessages(peerId)
+        val unackedIds = if (forceRetryUnacked) {
+            runCatching { peerDao.observeAllPeers().first().map { it.peerId } }.getOrDefault(emptyList())
+        } else emptyList()
+        (queuedIds + unackedIds).distinct().forEach { peerId ->
+            flushQueuedMessages(peerId, forceRetryUnacked = forceRetryUnacked)
         }
     }
 
-    private suspend fun flushQueuedMessages(peerId: String) {
+    private suspend fun flushQueuedMessages(peerId: String, forceRetryUnacked: Boolean = false) {
         val identity = currentIdentity ?: return
         val pending = runCatching { messageDao.getPendingMessagesForPeer(peerId) }.getOrDefault(emptyList())
         if (pending.isEmpty()) return
 
-        val peer = peerDao.getPeer(peerId)
+        var peer = peerDao.getPeer(peerId)
+        if (peer != null && peer.relayPubHex.length != 64 && peer.phoneNumber.isNotBlank() && identity.wanRendezvousEnabled) {
+            rendezvous.lookupPeerByPhoneNumber(peer.phoneNumber)?.let { card ->
+                val newRelayPub = card.relayPubHex.orEmpty()
+                val newIdPub = card.identityPubKeyB64.orEmpty()
+                if (newRelayPub.length == 64 && newIdPub.isNotEmpty()) {
+                    peer = peer!!.copy(
+                        relayPubHex = newRelayPub,
+                        identityPublicKey = newIdPub,
+                        publicIp = card.publicIp ?: peer!!.publicIp,
+                        publicUdpPort = card.publicUdpPort.takeIf { it > 0 } ?: peer!!.publicUdpPort
+                    )
+                    peerDao.upsertPeer(peer!!)
+                }
+            }
+        }
 
+        val now = System.currentTimeMillis()
         for (msg in pending) {
             val session = sessions[peerId]
             if (session != null) {
@@ -1999,10 +2215,11 @@ class P2pNodeManager(
                     writeSessionFrame(session, PacketType.CHAT_TEXT, encrypted)
                 }.isSuccess
                 if (deliveredDirect) {
-                    val acked = withTimeoutOrNull(2200L) { ackDef.await() } != null
+                    val acked = withTimeoutOrNull(2000L) { ackDef.await() } != null
                     pendingDirectAcks.remove(msg.id)
                     if (acked) {
                         messageDao.updateDeliveryStatus(msg.id, DeliveryStatus.DELIVERED)
+                        lastRelayRetryAt.remove(msg.id)
                         continue
                     } else if (!session.isLoopbackEcho && session.transportMode != TransportMode.BLUETOOTH_MESH) {
                         // Direct IP socket is stale; evict and fall through to cross-city relay
@@ -2021,13 +2238,17 @@ class P2pNodeManager(
                 }
             }
 
-            if (msg.deliveryStatus != DeliveryStatus.QUEUED && sessions[peerId] == null) {
-                // Already confirmed accepted by relay (`SENT_RELAY`), only awaiting recipient `E2EE_ACK`
-                if (msg.deliveryStatus == DeliveryStatus.SENT_RELAY) continue
+            if (msg.deliveryStatus == DeliveryStatus.SENT_RELAY && sessions[peerId] == null) {
+                val lastTry = lastRelayRetryAt[msg.id] ?: msg.timestamp
+                val cooldownElapsed = (now - lastTry) > 15_000L
+                if (!forceRetryUnacked || !cooldownElapsed) continue
             }
 
+            lastRelayRetryAt[msg.id] = now
             if (trySendViaMeshOrRelay(peerId, msg.id, msg.textContent, msg.timestamp, identity, peer)) {
                 messageDao.updateDeliveryStatus(msg.id, DeliveryStatus.SENT_RELAY)
+            } else if (msg.deliveryStatus != DeliveryStatus.QUEUED) {
+                messageDao.updateDeliveryStatus(msg.id, DeliveryStatus.QUEUED)
             }
         }
     }
@@ -2052,7 +2273,7 @@ class P2pNodeManager(
                     put("senderId", identity.nodeId)
                     put("senderName", identity.displayName)
                     put("senderIdentityPub", identity.publicKeyB64)
-                    put("senderRelayPub", identity.relayPubHex)
+                    put("senderRelayPub", identity.relayPubHex.ifEmpty { rendezvous.getRelayPubHex() })
                     put("ttl", DEFAULT_MESH_TTL)
                     put("msgId", msgId)
                     put("cipherB64", Base64.encodeToString(encrypted, Base64.NO_WRAP))
@@ -2130,7 +2351,7 @@ class P2pNodeManager(
                 // Watch for direct peer ACK; if socket is half-open (friend switched city/Wi-Fi), fall back seamlessly to Relay!
                 scope.launch(Dispatchers.IO) {
                     try {
-                        val acked = withTimeoutOrNull(2500L) { ackDef.await() } != null
+                        val acked = withTimeoutOrNull(2200L) { ackDef.await() } != null
                         if (acked) {
                             messageDao.updateDeliveryStatus(msgId, DeliveryStatus.DELIVERED)
                         } else if (!session.isLoopbackEcho && session.transportMode != TransportMode.BLUETOOTH_MESH) {
@@ -2156,6 +2377,7 @@ class P2pNodeManager(
             }
         }
 
+        lastRelayRetryAt[msgId] = now
         if (trySendViaMeshOrRelay(peerId, msgId, clean, now, identity, peer)) {
             messageDao.updateDeliveryStatus(msgId, DeliveryStatus.SENT_RELAY)
         }

@@ -28,6 +28,7 @@ import java.security.PrivateKey
 import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicInteger
 import javax.crypto.KeyAgreement
 import javax.crypto.Mac
 import javax.crypto.SecretKey
@@ -70,10 +71,10 @@ class DecentralizedRendezvous(
         private val PUBLIC_RELAYS = listOf(
             "wss://nos.lol",
             "wss://relay.damus.io",
-            "wss://relay.snort.social",
+            "wss://relay.primal.net",
             "wss://offchain.pub",
-            "wss://nostr.mom",
-            "wss://relay.primal.net"
+            "wss://relay.nostr.bg",
+            "wss://nostr.oxtr.dev"
         )
 
         /**
@@ -113,19 +114,27 @@ class DecentralizedRendezvous(
         }
     }
 
+    private class PublishAckState(val sentCount: Int) {
+        val rejectedCount = AtomicInteger(0)
+        val result = CompletableDeferred<Boolean>()
+    }
+
     private val client = OkHttpClient.Builder()
-        .pingInterval(20, TimeUnit.SECONDS)
-        .connectTimeout(8, TimeUnit.SECONDS)
+        .pingInterval(15, TimeUnit.SECONDS)
+        .connectTimeout(10, TimeUnit.SECONDS)
         .readTimeout(0, TimeUnit.MILLISECONDS)
+        .retryOnConnectionFailure(true)
         .build()
 
     private val sockets = ConcurrentHashMap<String, WebSocket>()
+    private val socketEpochs = ConcurrentHashMap<WebSocket, Int>()
     private val connectingRelays = ConcurrentHashMap.newKeySet<String>()
+    private val connectionEpoch = AtomicInteger(1)
     private val seenEventIds = ConcurrentHashMap.newKeySet<String>()
     private val seenEventOrder = ArrayDeque<String>()
     private val pendingDirectoryLookups =
         ConcurrentHashMap<String, Pair<String, CompletableDeferred<CryndalInviteToken.ParsedInvite?>>>()
-    private val pendingPublishAcks = ConcurrentHashMap<String, CompletableDeferred<Boolean>>()
+    private val pendingPublishAcks = ConcurrentHashMap<String, PublishAckState>()
 
     private var relaySecret32: ByteArray? = null
     private var relayPubHex: String = ""
@@ -168,15 +177,28 @@ class DecentralizedRendezvous(
         relaySecret32 = sec
         relayPubHex = Secp256k1Schnorr.toHex(Secp256k1Schnorr.deriveXOnlyPublicKey(sec))
 
-        if (maintainJob?.isActive == true) return
+        if (maintainJob?.isActive == true) {
+            PUBLIC_RELAYS.forEach { url ->
+                if (!sockets.containsKey(url) && !connectingRelays.contains(url)) {
+                    connectRelay(url, connectionEpoch.get())
+                }
+            }
+            return
+        }
         maintainJob = scope.launch(Dispatchers.IO) {
+            var ticks = 0
             while (isActive) {
+                val epoch = connectionEpoch.get()
                 PUBLIC_RELAYS.forEach { url ->
                     if (!sockets.containsKey(url) && !connectingRelays.contains(url)) {
-                        connectRelay(url)
+                        connectRelay(url, epoch)
                     }
                 }
-                delay(15_000)
+                if (ticks > 0 && ticks % 2 == 0 && sockets.isNotEmpty()) {
+                    pollStoredEventsNow()
+                }
+                ticks++
+                delay(10_000)
             }
         }
     }
@@ -188,16 +210,55 @@ class DecentralizedRendezvous(
     fun forceReconnectRelays() {
         if (relaySecret32 == null || relayPubHex.length != 64) return
         scope.launch(Dispatchers.IO) {
+            val newEpoch = connectionEpoch.incrementAndGet()
             val oldSockets = sockets.values.toList()
             sockets.clear()
+            socketEpochs.clear()
             connectingRelays.clear()
             _connectedRelayCount.value = 0
             oldSockets.forEach { runCatching { it.cancel() } }
-            delay(250)
+            runCatching { client.connectionPool.evictAll() }
+            delay(180)
             PUBLIC_RELAYS.forEach { url ->
-                connectRelay(url)
+                connectRelay(url, newEpoch)
             }
         }
+    }
+
+    suspend fun ensureConnectedNow(waitMs: Long = 3500L): Int {
+        if (relaySecret32 == null || relayPubHex.length != 64) return 0
+        if (sockets.isNotEmpty()) return sockets.size
+        val epoch = connectionEpoch.get()
+        PUBLIC_RELAYS.forEach { url ->
+            if (!sockets.containsKey(url) && !connectingRelays.contains(url)) {
+                connectRelay(url, epoch)
+            }
+        }
+        var waited = 0L
+        while (sockets.isEmpty() && waited < waitMs) {
+            delay(200)
+            waited += 200
+        }
+        return sockets.size
+    }
+
+    fun pollStoredEventsNow() {
+        if (relayPubHex.length != 64 || sockets.isEmpty()) return
+        val subId = "cryndal-sync-${UUID.randomUUID().toString().take(6)}"
+        val sinceStored = (System.currentTimeMillis() / 1000L) - (7L * 24L * 3600L)
+        val filter = JSONObject().apply {
+            put(
+                "kinds",
+                JSONArray()
+                    .put(EVENT_KIND_STORED_MSG)
+                    .put(EVENT_KIND_SIGNAL)
+                    .put(EVENT_KIND_REPLACEABLE)
+            )
+            put("#p", JSONArray().put(relayPubHex))
+            put("since", sinceStored)
+        }
+        val reqMsg = JSONArray().put("REQ").put(subId).put(filter).toString()
+        sockets.values.forEach { ws -> runCatching { ws.send(reqMsg) } }
     }
 
     fun updateNetworkSnapshot(
@@ -265,14 +326,7 @@ class DecentralizedRendezvous(
     suspend fun lookupPeerByPhoneNumber(rawPhone: String): CryndalInviteToken.ParsedInvite? {
         if (!PhoneDirectoryCrypto.isValidPhoneNumber(rawPhone)) return null
 
-        var waitedMs = 0L
-        while (sockets.isEmpty() && waitedMs < 4000L) {
-            PUBLIC_RELAYS.forEach { url ->
-                if (!sockets.containsKey(url) && !connectingRelays.contains(url)) connectRelay(url)
-            }
-            delay(250)
-            waitedMs += 250
-        }
+        ensureConnectedNow(waitMs = 4000L)
         if (sockets.isEmpty()) return null
 
         val normalized = PhoneDirectoryCrypto.normalizePhoneNumber(rawPhone)
@@ -355,17 +409,10 @@ class DecentralizedRendezvous(
         text: String,
         timestamp: Long
     ): Boolean {
-        var waited = 0L
-        while (sockets.isEmpty() && waited < 3000L) {
-            PUBLIC_RELAYS.forEach { url ->
-                if (!sockets.containsKey(url) && !connectingRelays.contains(url)) connectRelay(url)
-            }
-            delay(250)
-            waited += 250
-        }
+        ensureConnectedNow(waitMs = 4000L)
         if (sockets.isEmpty()) return false
 
-        // Use NIP-78 (30078) with unique `d` tag per messageId so EVERY public relay accepts & stores it reliably
+        // Use NIP-78 (30078) with unique `d` tag per messageId so open public relays store & deliver it cleanly
         val eventId = sendSealedEvent(
             kind = EVENT_KIND_REPLACEABLE,
             peerRelayPubHex = peerRelayPubHex,
@@ -381,13 +428,18 @@ class DecentralizedRendezvous(
             extraTagD = "cryndal-msg:$messageId"
         ) ?: return false
 
-        val ackDeferred = pendingPublishAcks[eventId]
-        val confirmed = if (ackDeferred != null) {
-            withTimeoutOrNull(2500L) { ackDeferred.await() } ?: true
+        val ackState = pendingPublishAcks[eventId]
+        val confirmed = if (ackState != null) {
+            withTimeoutOrNull(4500L) { ackState.result.await() } == true
         } else {
-            true
+            false
         }
         pendingPublishAcks.remove(eventId)
+        if (!confirmed && sockets.isNotEmpty()) {
+            // If sockets were half-open (e.g., dead carrier/Wi-Fi TCP flow), reset sockets so next retry succeeds
+            Log.w(TAG, "Relay publish unconfirmed for $messageId across ${sockets.size} socket(s); refreshing relays")
+            forceReconnectRelays()
+        }
         return confirmed
     }
 
@@ -512,26 +564,36 @@ class DecentralizedRendezvous(
 
         val frame = """["EVENT",{"id":"$idHex","pubkey":$pubEscaped,"created_at":$createdAt,"kind":$kind,"tags":$tagsJson,"content":$contentEscaped,"sig":"$sigHex"}]"""
 
-        pendingPublishAcks[idHex] = CompletableDeferred()
+        val activeSockets = sockets.values.toList()
+        if (activeSockets.isEmpty()) return null
 
-        var sent = false
-        sockets.values.forEach { ws ->
-            if (ws.send(frame)) sent = true
+        var sentCount = 0
+        activeSockets.forEach { ws ->
+            if (ws.send(frame)) sentCount++
         }
-        if (!sent) {
-            pendingPublishAcks.remove(idHex)
-            return null
-        }
+        if (sentCount == 0) return null
+
+        pendingPublishAcks[idHex] = PublishAckState(sentCount)
         return idHex
     }
 
-    private fun connectRelay(url: String) {
+    private fun connectRelay(url: String, targetEpoch: Int = connectionEpoch.get()) {
         if (!connectingRelays.add(url)) return
         val req = Request.Builder().url(url).build()
-        client.newWebSocket(req, object : WebSocketListener() {
+        val listener = object : WebSocketListener() {
             override fun onOpen(webSocket: WebSocket, response: Response) {
                 connectingRelays.remove(url)
-                sockets[url] = webSocket
+                if (targetEpoch != connectionEpoch.get()) {
+                    runCatching { webSocket.cancel() }
+                    return
+                }
+                socketEpochs[webSocket] = targetEpoch
+                sockets.put(url, webSocket)?.let { prev ->
+                    if (prev !== webSocket) {
+                        socketEpochs.remove(prev)
+                        runCatching { prev.cancel() }
+                    }
+                }
                 _connectedRelayCount.value = sockets.size
                 subscribeForMe(webSocket)
                 if (PhoneDirectoryCrypto.isValidPhoneNumber(localPhoneNumber)) {
@@ -548,23 +610,27 @@ class DecentralizedRendezvous(
             }
 
             override fun onMessage(webSocket: WebSocket, text: String) {
+                if (socketEpochs[webSocket] != connectionEpoch.get()) return
                 scope.launch(Dispatchers.IO) {
-                    handleRelayFrame(text)
+                    handleRelayFrame(webSocket, text)
                 }
             }
 
             override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
                 connectingRelays.remove(url)
+                socketEpochs.remove(webSocket)
                 sockets.remove(url, webSocket)
                 _connectedRelayCount.value = sockets.size
             }
 
             override fun onClosed(webSocket: WebSocket, code: Int, reason: String) {
                 connectingRelays.remove(url)
+                socketEpochs.remove(webSocket)
                 sockets.remove(url, webSocket)
                 _connectedRelayCount.value = sockets.size
             }
-        })
+        }
+        client.newWebSocket(req, listener)
     }
 
     private fun subscribeForMe(ws: WebSocket) {
@@ -597,17 +663,34 @@ class DecentralizedRendezvous(
         return true
     }
 
-    private suspend fun handleRelayFrame(raw: String) {
+    private suspend fun handleRelayFrame(sourceWs: WebSocket, raw: String) {
         val arr = runCatching { JSONArray(raw) }.getOrNull() ?: return
         val frameType = arr.optString(0)
         if (frameType == "OK") {
             val eventId = arr.optString(1)
-            val accepted = arr.optBoolean(2, true)
-            if (accepted) {
-                pendingPublishAcks[eventId]?.complete(true)
-            } else {
-                Log.w(TAG, "Relay rejected event $eventId: ${arr.optString(3)}")
+            val accepted = arr.optBoolean(2, false)
+            val tracker = pendingPublishAcks[eventId]
+            if (tracker != null) {
+                if (accepted) {
+                    tracker.result.complete(true)
+                } else {
+                    Log.w(TAG, "Relay rejected event $eventId: ${arr.optString(3)}")
+                    if (tracker.rejectedCount.incrementAndGet() >= tracker.sentCount) {
+                        tracker.result.complete(false)
+                    }
+                }
             }
+            return
+        }
+        if (frameType == "EOSE") {
+            val subId = arr.optString(1)
+            if (subId.startsWith("cryndal-sync-")) {
+                runCatching { sourceWs.send(JSONArray().put("CLOSE").put(subId).toString()) }
+            }
+            return
+        }
+        if (frameType == "NOTICE") {
+            Log.d(TAG, "Relay notice: ${arr.optString(1)}")
             return
         }
         if (arr.length() < 3 || frameType != "EVENT") return
@@ -719,9 +802,11 @@ class DecentralizedRendezvous(
     }
 
     fun stop() {
+        connectionEpoch.incrementAndGet()
         maintainJob?.cancel()
         maintainJob = null
         connectingRelays.clear()
+        socketEpochs.clear()
         sockets.values.forEach { runCatching { it.close(1000, "shutdown") } }
         sockets.clear()
         _connectedRelayCount.value = 0

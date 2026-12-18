@@ -25,6 +25,10 @@ import com.cryndal.chat.p2p.DiscoveredPeer
 import com.cryndal.chat.p2p.DiscoveryTransport
 import com.cryndal.chat.p2p.NodeStatus
 import com.cryndal.chat.p2p.OutgoingFilePayload
+import com.cryndal.chat.update.AppUpdateManager
+import com.cryndal.chat.update.AppUpdateState
+import com.cryndal.chat.update.InstallLaunchResult
+import com.cryndal.chat.update.UpdateReleaseInfo
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
@@ -58,20 +62,69 @@ class CryndalViewModel(application: Application) : AndroidViewModel(application)
     val localAudioLevel: StateFlow<Float> = repo.localAudioLevel
     val remoteAudioLevel: StateFlow<Float> = repo.remoteAudioLevel
 
+    private val updateManager = AppUpdateManager(application, viewModelScope)
+    val updateState: StateFlow<AppUpdateState> = updateManager.updateState
+
     private val _isConnecting = MutableStateFlow(false)
     val isConnecting: StateFlow<Boolean> = _isConnecting.asStateFlow()
 
     private val _events = MutableSharedFlow<String>(extraBufferCapacity = 8)
     val events = _events.asSharedFlow()
 
+    private var didAutoCheckUpdates = false
+
     init {
         viewModelScope.launch {
             repo.localIdentity.collect { identity ->
                 if (identity.isInitialized) {
                     repo.ensureKeysAndStartNode(identity)
+                    if (!didAutoCheckUpdates) {
+                        didAutoCheckUpdates = true
+                        if (identity.updateSource.isNotBlank()) {
+                            updateManager.checkForUpdates(identity.updateSource, manual = false)
+                        }
+                    }
                 }
             }
         }
+    }
+
+    fun onChatOpened(peerId: String) {
+        repo.onChatOpened(peerId)
+    }
+
+    fun checkForUpdatesManual() {
+        val source = localIdentity.value?.updateSource.orEmpty()
+        updateManager.checkForUpdates(source, manual = true)
+    }
+
+    fun setUpdateSource(source: String) {
+        viewModelScope.launch {
+            repo.setUpdateSource(source)
+            _events.tryEmit("Update source saved")
+        }
+    }
+
+    fun downloadUpdate(info: UpdateReleaseInfo) {
+        updateManager.startDownload(info)
+    }
+
+    fun installUpdate(apkFile: File) {
+        when (updateManager.launchInstaller(apkFile)) {
+            InstallLaunchResult.LAUNCHED -> Unit
+            InstallLaunchResult.NEEDS_PERMISSION ->
+                _events.tryEmit("Allow 'Install unknown apps' for Cryndal Chat, then tap Install Now.")
+            InstallLaunchResult.FAILED ->
+                _events.tryEmit("Could not open APK installer. Please retry download.")
+        }
+    }
+
+    fun refreshUpdateInstallPermission() {
+        updateManager.refreshInstallPermissionState()
+    }
+
+    fun dismissUpdateDialog() {
+        updateManager.cancelDownloadOrDismiss()
     }
 
     fun observePeer(peerId: String) = repo.observePeer(peerId)
@@ -271,47 +324,16 @@ class CryndalViewModel(application: Application) : AndroidViewModel(application)
     }
 
     fun reconnectSavedPeer(peer: PeerEntity, onConnected: (String) -> Unit = {}) {
-        if (peer.bluetoothAddress.isNotEmpty() && peer.lastIp.isEmpty() && peer.publicIp.isEmpty() && peer.relayPubHex.isEmpty()) {
-            _isConnecting.value = true
-            repo.connectDiscoveredPeer(
-                DiscoveredPeer(
-                    serviceName = peer.peerId,
-                    peerId = peer.peerId,
-                    displayName = peer.displayName,
-                    host = peer.bluetoothAddress,
-                    port = 0,
-                    transport = DiscoveryTransport.BLUETOOTH_MESH,
-                    bluetoothAddress = peer.bluetoothAddress
-                )
-            ) { result ->
-                viewModelScope.launch {
-                    _isConnecting.value = false
-                    result.onSuccess { onConnected(it) }
-                        .onFailure { _events.tryEmit(it.localizedMessage ?: "Bluetooth peer unreachable") }
-                }
-            }
-            return
-        }
-
-        val invite = CryndalInviteToken.ParsedInvite(
-            nodeId = peer.peerId,
-            displayName = peer.displayName,
-            host = peer.lastIp,
-            port = peer.lastPort,
-            publicIp = peer.publicIp.takeIf { it.isNotEmpty() },
-            publicUdpPort = peer.publicUdpPort,
-            identityPubKeyB64 = peer.identityPublicKey.takeIf { it.isNotEmpty() },
-            relayPubHex = peer.relayPubHex.takeIf { it.isNotEmpty() }
-        )
+        if (_isConnecting.value) return
         _isConnecting.value = true
-        repo.connectUsingInvite(invite, knownPhone = peer.phoneNumber) { result ->
+        repo.reconnectSavedPeerNow(peer) { result ->
             viewModelScope.launch {
                 _isConnecting.value = false
-                result.onSuccess { id ->
-                    _events.tryEmit("E2EE tunnel connected")
-                    onConnected(id)
+                result.onSuccess { statusMsg ->
+                    _events.tryEmit(statusMsg)
+                    onConnected(peer.peerId)
                 }.onFailure { err ->
-                    _events.tryEmit(err.localizedMessage ?: "Peer unreachable")
+                    _events.tryEmit(err.localizedMessage ?: "Friend unreachable right now")
                 }
             }
         }

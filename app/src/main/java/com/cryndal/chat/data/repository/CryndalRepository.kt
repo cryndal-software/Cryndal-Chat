@@ -73,15 +73,20 @@ class CryndalRepository(
     suspend fun setNotificationsEnabled(enabled: Boolean) = preferences.setNotificationsEnabled(enabled)
     suspend fun setBackgroundServiceEnabled(enabled: Boolean) = preferences.setBackgroundServiceEnabled(enabled)
     suspend fun setThemeMode(mode: ThemeMode) = preferences.setThemeMode(mode)
+    suspend fun setUpdateSource(source: String) = preferences.setUpdateSource(source)
     suspend fun rotateKeys() = preferences.rotateIdentityKeys()
 
     fun refreshNetwork() = p2pManager.refreshNetworkDiagnostics()
     fun startDiscovery() = p2pManager.startDiscovery()
     fun stopDiscovery() = p2pManager.stopDiscovery()
     fun startOfflineMeshAfterPermissionGrant() = p2pManager.startOfflineMeshAfterPermissionGrant()
+    fun onChatOpened(peerId: String) = p2pManager.onChatOpened(peerId)
 
     fun connectByPhoneNumber(phone: String, onResult: (Result<String>) -> Unit) =
         p2pManager.connectByPhoneNumber(phone, onResult)
+
+    fun reconnectSavedPeerNow(peer: PeerEntity, onResult: (Result<String>) -> Unit) =
+        p2pManager.reconnectSavedPeerNow(peer, onResult)
 
     fun connectDiscoveredPeer(peer: DiscoveredPeer, onResult: (Result<String>) -> Unit) =
         p2pManager.connectDiscoveredPeer(peer, onResult)
