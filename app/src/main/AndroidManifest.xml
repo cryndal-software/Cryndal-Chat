@@ -13,18 +13,17 @@
     <uses-permission android:name="android.permission.VIBRATE" />
     <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED" />
 
-    <!-- Notifications for incoming messages, voice calls & persistent mesh service -->
+    <!-- Notifications for incoming messages & persistent mesh service -->
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
-    <uses-permission android:name="android.permission.USE_FULL_SCREEN_INTENT" />
     <uses-permission android:name="android.permission.REQUEST_INSTALL_PACKAGES" />
 
-    <!-- Background Foreground Service so messages and calls are not missed -->
+    <!-- Background Foreground Service so messages are not missed -->
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_REMOTE_MESSAGING" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_DATA_SYNC" />
     <uses-permission android:name="android.permission.REQUEST_IGNORE_BATTERY_OPTIMIZATIONS" />
 
-    <!-- Microphone for encrypted P2P voice calling (requested at runtime) -->
+    <!-- Microphone for encrypted voice notes (requested at runtime) -->
     <uses-permission android:name="android.permission.RECORD_AUDIO" />
 
     <!-- Bluetooth Offline Mesh: Android 12+ (API 31+) -->
@@ -102,10 +101,6 @@
                 <action android:name="com.cryndal.chat.ACTION_RESTART_MESH" />
             </intent-filter>
         </receiver>
-
-        <receiver
-            android:name=".service.CryndalCallActionReceiver"
-            android:exported="false" />
 
         <provider
             android:name="androidx.core.content.FileProvider"

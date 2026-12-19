@@ -14,12 +14,10 @@ import androidx.lifecycle.viewModelScope
 import com.cryndal.chat.CryndalApp
 import com.cryndal.chat.crypto.PhoneDirectoryCrypto
 import java.io.ByteArrayOutputStream
-import com.cryndal.chat.data.local.CallLogEntity
 import com.cryndal.chat.data.local.LocalNodeIdentity
 import com.cryndal.chat.data.local.MessageEntity
 import com.cryndal.chat.data.local.PeerEntity
 import com.cryndal.chat.data.local.ThemeMode
-import com.cryndal.chat.p2p.CallState
 import com.cryndal.chat.p2p.CryndalInviteToken
 import com.cryndal.chat.p2p.DiscoveredPeer
 import com.cryndal.chat.p2p.DiscoveryTransport
@@ -52,15 +50,12 @@ class CryndalViewModel(application: Application) : AndroidViewModel(application)
     val vaultFiles: StateFlow<List<MessageEntity>> = repo.allVaultFiles
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
 
-    val callLogs: StateFlow<List<CallLogEntity>> = repo.callLogs
-        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
-
     val nodeStatus: StateFlow<NodeStatus> = repo.nodeStatus
     val discoveredPeers: StateFlow<List<DiscoveredPeer>> = repo.discoveredPeers
     val connectedPeerIds: StateFlow<Set<String>> = repo.connectedPeerIds
-    val callState: StateFlow<CallState> = repo.callState
-    val localAudioLevel: StateFlow<Float> = repo.localAudioLevel
-    val remoteAudioLevel: StateFlow<Float> = repo.remoteAudioLevel
+    val typingPeerIds: StateFlow<Set<String>> = repo.typingPeerIds
+    val playingVoiceMsgId: StateFlow<String?> = repo.playingVoiceMsgId
+    val isRecordingVoice: StateFlow<Boolean> = repo.isRecordingVoice
 
     private val updateManager = AppUpdateManager(application, viewModelScope)
     val updateState: StateFlow<AppUpdateState> = updateManager.updateState
@@ -75,7 +70,7 @@ class CryndalViewModel(application: Application) : AndroidViewModel(application)
 
     init {
         viewModelScope.launch {
-            repo.callFeedback.collect { msg ->
+            repo.feedback.collect { msg ->
                 _events.tryEmit(msg)
             }
         }
@@ -252,6 +247,60 @@ class CryndalViewModel(application: Application) : AndroidViewModel(application)
         viewModelScope.launch { repo.setThemeMode(mode) }
     }
 
+    fun setCustomRelays(rawUrls: String) {
+        viewModelScope.launch {
+            repo.setCustomRelays(rawUrls)
+            _events.tryEmit("Nostr relay list updated")
+        }
+    }
+
+    fun setNtfyEnabled(enabled: Boolean) {
+        viewModelScope.launch {
+            repo.setNtfyEnabled(enabled)
+            _events.tryEmit(
+                if (enabled) "ntfy.sh zero-metadata wake-up enabled"
+                else "ntfy.sh wake-up disabled"
+            )
+        }
+    }
+
+    fun setNtfyServerUrl(url: String) {
+        viewModelScope.launch {
+            repo.setNtfyServerUrl(url)
+            _events.tryEmit("Push server URL saved")
+        }
+    }
+
+    fun resetNtfyTopic() {
+        viewModelScope.launch {
+            repo.resetNtfyTopic()
+            _events.tryEmit("New private wake-up topic generated")
+        }
+    }
+
+    fun setSendReadReceipts(enabled: Boolean) {
+        viewModelScope.launch { repo.setSendReadReceipts(enabled) }
+    }
+
+    fun setSendTypingIndicators(enabled: Boolean) {
+        viewModelScope.launch { repo.setSendTypingIndicators(enabled) }
+    }
+
+    fun setDefaultDisappearMs(durationMs: Long) {
+        viewModelScope.launch {
+            repo.setDefaultDisappearMs(durationMs)
+            _events.tryEmit("Default disappearing timer updated")
+        }
+    }
+
+    fun getActiveRelays(): List<String> = repo.getActiveRelays()
+    fun getCacheSizeBytes(): Long = repo.getCacheSizeBytes()
+    fun clearMediaCache() {
+        val bytes = repo.clearMediaCache()
+        val kb = bytes / 1024L
+        _events.tryEmit("Cleared ${kb} KB of cached media & voice notes")
+    }
+
     fun rotateKeys() {
         viewModelScope.launch {
             repo.rotateKeys()
@@ -373,7 +422,8 @@ class CryndalViewModel(application: Application) : AndroidViewModel(application)
             publicUdpPort = status.publicUdpPort,
             identityPubKeyB64 = id.publicKeyB64,
             relayPubHex = id.relayPubHex,
-            bio = id.bio
+            bio = id.bio,
+            ntfyTopic = if (id.ntfyEnabled) id.ntfyTopic else ""
         )
     }
 
@@ -412,9 +462,15 @@ class CryndalViewModel(application: Application) : AndroidViewModel(application)
         }
     }
 
-    fun sendMessage(peerId: String, text: String) {
+    fun sendMessage(
+        peerId: String,
+        text: String,
+        replyToId: String? = null,
+        replyToPreview: String? = null,
+        replyToSender: String? = null
+    ) {
         viewModelScope.launch {
-            val res = repo.sendMessage(peerId, text)
+            val res = repo.sendMessage(peerId, text, replyToId, replyToPreview, replyToSender)
             res.onFailure { err ->
                 _events.tryEmit(err.localizedMessage ?: "Peer is offline")
             }
@@ -431,18 +487,49 @@ class CryndalViewModel(application: Application) : AndroidViewModel(application)
         _events.tryEmit("Encrypting & streaming ${payload.displayName}...")
     }
 
-    fun startVoiceCall(peerId: String) {
-        val res = repo.startVoiceCall(peerId)
-        res.onFailure { err ->
-            _events.tryEmit(err.localizedMessage ?: "Unable to start encrypted call")
+    fun startVoiceNoteRecording() {
+        if (!repo.startVoiceNoteRecording()) {
+            _events.tryEmit("Could not access microphone for voice note")
         }
     }
 
-    fun acceptCall() = repo.acceptCall()
-    fun declineCall() = repo.declineCall()
-    fun endCall() = repo.endCall()
-    fun toggleMute() = repo.toggleMute()
-    fun toggleSpeaker() = repo.toggleSpeaker()
+    fun stopAndSendVoiceNote(peerId: String) {
+        val result = repo.stopVoiceNoteRecording()
+        if (result == null) {
+            _events.tryEmit("Voice note too short — cancelled")
+            return
+        }
+        val (file, durationMs) = result
+        viewModelScope.launch {
+            repo.sendVoiceNote(peerId, file, durationMs).onFailure { err ->
+                _events.tryEmit(err.localizedMessage ?: "Could not send voice note")
+            }
+        }
+    }
+
+    fun cancelVoiceNoteRecording() = repo.cancelVoiceNoteRecording()
+
+    fun toggleVoiceNotePlayback(messageId: String, localPath: String) =
+        repo.toggleVoiceNotePlayback(messageId, localPath)
+
+    fun editMessage(peerId: String, messageId: String, newText: String) =
+        repo.editMessage(peerId, messageId, newText)
+
+    fun deleteMessage(peerId: String, messageId: String) =
+        repo.deleteMessage(peerId, messageId)
+
+    fun toggleReaction(peerId: String, messageId: String, emoji: String) =
+        repo.toggleReaction(peerId, messageId, emoji)
+
+    fun togglePinMessage(peerId: String, messageId: String, pinned: Boolean) =
+        repo.togglePinMessage(peerId, messageId, pinned)
+
+    fun setDisappearTimer(peerId: String, durationMs: Long) {
+        repo.setDisappearTimer(peerId, durationMs)
+        _events.tryEmit("Disappearing message timer updated")
+    }
+
+    fun sendTyping(peerId: String) = repo.sendTyping(peerId)
 
     fun deletePeerHistory(peerId: String) {
         viewModelScope.launch {

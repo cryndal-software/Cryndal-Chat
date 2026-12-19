@@ -1,7 +1,5 @@
 package com.cryndal.chat.data.repository
 
-import com.cryndal.chat.data.local.CallLogDao
-import com.cryndal.chat.data.local.CallLogEntity
 import com.cryndal.chat.data.local.LocalNodeIdentity
 import com.cryndal.chat.data.local.MessageDao
 import com.cryndal.chat.data.local.MessageEntity
@@ -9,7 +7,6 @@ import com.cryndal.chat.data.local.NodePreferences
 import com.cryndal.chat.data.local.PeerDao
 import com.cryndal.chat.data.local.PeerEntity
 import com.cryndal.chat.data.local.ThemeMode
-import com.cryndal.chat.p2p.CallState
 import com.cryndal.chat.p2p.CryndalInviteToken
 import com.cryndal.chat.p2p.DiscoveredPeer
 import com.cryndal.chat.p2p.NodeStatus
@@ -18,26 +15,25 @@ import com.cryndal.chat.p2p.P2pNodeManager
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.SharedFlow
 import kotlinx.coroutines.flow.StateFlow
+import java.io.File
 
 class CryndalRepository(
     private val peerDao: PeerDao,
     private val messageDao: MessageDao,
-    private val callLogDao: CallLogDao,
     private val preferences: NodePreferences,
     private val p2pManager: P2pNodeManager
 ) {
     val localIdentity: Flow<LocalNodeIdentity> = preferences.nodeIdentityFlow
     val allPeers: Flow<List<PeerEntity>> = peerDao.observeAllPeers()
     val allVaultFiles: Flow<List<MessageEntity>> = messageDao.observeAllFiles()
-    val callLogs: Flow<List<CallLogEntity>> = callLogDao.observeCallLogs()
 
     val nodeStatus: StateFlow<NodeStatus> = p2pManager.nodeStatus
     val discoveredPeers: StateFlow<List<DiscoveredPeer>> = p2pManager.discoveredPeers
     val connectedPeerIds: StateFlow<Set<String>> = p2pManager.connectedPeerIds
-    val callState: StateFlow<CallState> = p2pManager.callState
-    val callFeedback: SharedFlow<String> = p2pManager.callFeedback
-    val localAudioLevel: StateFlow<Float> = p2pManager.voiceEngine.localLevel
-    val remoteAudioLevel: StateFlow<Float> = p2pManager.voiceEngine.remoteLevel
+    val typingPeerIds: StateFlow<Set<String>> = p2pManager.typingPeerIds
+    val feedback: SharedFlow<String> = p2pManager.feedback
+    val playingVoiceMsgId: StateFlow<String?> = p2pManager.voiceNotes.playingMessageId
+    val isRecordingVoice: StateFlow<Boolean> = p2pManager.voiceNotes.isRecording
 
     fun observePeer(peerId: String): Flow<PeerEntity?> = peerDao.observePeer(peerId)
     fun observeMessages(peerId: String): Flow<List<MessageEntity>> = messageDao.observeMessagesForPeer(peerId)
@@ -59,7 +55,9 @@ class CryndalRepository(
     }
 
     suspend fun ensureKeysAndStartNode(identity: LocalNodeIdentity) {
-        val ensured = if (identity.nodeId.isEmpty()) preferences.ensureKeyPairAndNodeId() else identity
+        val ensured = if (identity.nodeId.isEmpty() || (identity.ntfyEnabled && identity.ntfyTopic.isBlank())) {
+            preferences.ensureKeyPairAndNodeId()
+        } else identity
         p2pManager.startNode(ensured)
     }
 
@@ -76,7 +74,18 @@ class CryndalRepository(
     suspend fun setBackgroundServiceEnabled(enabled: Boolean) = preferences.setBackgroundServiceEnabled(enabled)
     suspend fun setThemeMode(mode: ThemeMode) = preferences.setThemeMode(mode)
     suspend fun setUpdateSource(source: String) = preferences.setUpdateSource(source)
+    suspend fun setCustomRelays(rawUrls: String) = preferences.setCustomRelays(rawUrls)
+    suspend fun setNtfyEnabled(enabled: Boolean) = preferences.setNtfyEnabled(enabled)
+    suspend fun setNtfyServerUrl(url: String) = preferences.setNtfyServerUrl(url)
+    suspend fun resetNtfyTopic() = preferences.resetNtfyTopic()
+    suspend fun setSendReadReceipts(enabled: Boolean) = preferences.setSendReadReceipts(enabled)
+    suspend fun setSendTypingIndicators(enabled: Boolean) = preferences.setSendTypingIndicators(enabled)
+    suspend fun setDefaultDisappearMs(durationMs: Long) = preferences.setDefaultDisappearMs(durationMs)
     suspend fun rotateKeys() = preferences.rotateIdentityKeys()
+
+    fun getActiveRelays(): List<String> = p2pManager.getActiveRelays()
+    fun getCacheSizeBytes(): Long = p2pManager.getStorageCacheSizeBytes()
+    fun clearMediaCache(): Long = p2pManager.clearMediaCache()
 
     fun refreshNetwork() = p2pManager.refreshNetworkDiagnostics()
     fun startDiscovery() = p2pManager.startDiscovery()
@@ -108,18 +117,42 @@ class CryndalRepository(
     suspend fun markPeerRead(peerId: String) = peerDao.clearUnread(peerId)
     suspend fun setPeerVerified(peerId: String, verified: Boolean) = peerDao.setVerified(peerId, verified)
 
-    suspend fun sendMessage(peerId: String, text: String): Result<Unit> =
-        p2pManager.sendTextMessage(peerId, text)
+    suspend fun sendMessage(
+        peerId: String,
+        text: String,
+        replyToId: String? = null,
+        replyToPreview: String? = null,
+        replyToSender: String? = null
+    ): Result<Unit> = p2pManager.sendTextMessage(peerId, text, replyToId, replyToPreview, replyToSender)
 
     fun sendFile(peerId: String, payload: OutgoingFilePayload) =
         p2pManager.sendFile(peerId, payload)
 
-    fun startVoiceCall(peerId: String): Result<Unit> = p2pManager.startVoiceCall(peerId)
-    fun acceptCall() = p2pManager.acceptIncomingCall()
-    fun declineCall() = p2pManager.declineIncomingCall()
-    fun endCall() = p2pManager.endActiveCall()
-    fun toggleMute() = p2pManager.toggleMute()
-    fun toggleSpeaker() = p2pManager.toggleSpeaker()
+    fun startVoiceNoteRecording(): Boolean = p2pManager.voiceNotes.startRecording()
+    fun stopVoiceNoteRecording(): Pair<File, Long>? = p2pManager.voiceNotes.stopRecording()
+    fun cancelVoiceNoteRecording() = p2pManager.voiceNotes.cancelRecording()
+    fun toggleVoiceNotePlayback(messageId: String, localPath: String) =
+        p2pManager.voiceNotes.togglePlayback(messageId, localPath)
+
+    suspend fun sendVoiceNote(peerId: String, audioFile: File, durationMs: Long): Result<Unit> =
+        p2pManager.sendVoiceNote(peerId, audioFile, durationMs)
+
+    fun editMessage(peerId: String, messageId: String, newText: String) =
+        p2pManager.sendEditMessage(peerId, messageId, newText)
+
+    fun deleteMessage(peerId: String, messageId: String) =
+        p2pManager.sendDeleteMessage(peerId, messageId)
+
+    fun toggleReaction(peerId: String, messageId: String, emoji: String) =
+        p2pManager.toggleReaction(peerId, messageId, emoji)
+
+    fun togglePinMessage(peerId: String, messageId: String, pinned: Boolean) =
+        p2pManager.togglePinMessage(peerId, messageId, pinned)
+
+    fun setDisappearTimer(peerId: String, durationMs: Long) =
+        p2pManager.setDisappearTimer(peerId, durationMs)
+
+    fun sendTyping(peerId: String) = p2pManager.sendTypingIndicator(peerId)
 
     suspend fun deletePeerHistory(peerId: String) {
         messageDao.deleteMessagesForPeer(peerId)
@@ -128,10 +161,9 @@ class CryndalRepository(
 
     suspend fun wipeAllLocalData() {
         p2pManager.shutdown()
-        p2pManager.vaultDir.listFiles()?.forEach { it.delete() }
+        p2pManager.clearMediaCache()
         messageDao.deleteAllMessages()
         peerDao.deleteAllPeers()
-        callLogDao.deleteAllCallLogs()
         preferences.clearAll()
     }
 }

@@ -21,15 +21,20 @@ object CryndalNotificationHelper {
 
     const val CHANNEL_SERVICE = "cryndal_background_service"
     const val CHANNEL_MESSAGES = "cryndal_messages_v2"
-    const val CHANNEL_CALLS = "cryndal_calls_v2"
 
     const val NOTIF_ID_SERVICE = 1001
-    const val NOTIF_ID_CALL = 2001
     const val EXTRA_OPEN_PEER_ID = "extra_open_peer_id"
-    const val EXTRA_OPEN_CALL = "extra_open_call"
 
     @Volatile
     var activeChatPeerId: String? = null
+
+    private fun pendingIntentFlags(): Int {
+        return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+        } else {
+            PendingIntent.FLAG_UPDATE_CURRENT
+        }
+    }
 
     private fun smsSoundUri(context: Context): Uri =
         Uri.parse("android.resource://${context.packageName}/${R.raw.cryndal_sms_tone}")
@@ -43,7 +48,7 @@ object CryndalNotificationHelper {
             "Cryndal Background Connection",
             NotificationManager.IMPORTANCE_LOW
         ).apply {
-            description = "Keeps Cryndal P2P & offline mesh ready so you don't miss messages or calls"
+            description = "Keeps Cryndal encrypted messaging & offline mesh ready"
             setShowBadge(false)
         }
 
@@ -63,22 +68,8 @@ object CryndalNotificationHelper {
             setSound(smsSoundUri(context), smsAttrs)
         }
 
-        val callChannel = NotificationChannel(
-            CHANNEL_CALLS,
-            "Incoming Voice Calls",
-            NotificationManager.IMPORTANCE_HIGH
-        ).apply {
-            description = "Encrypted P2P & cross-city voice calls"
-            enableVibration(true)
-            vibrationPattern = longArrayOf(0, 500, 350, 500)
-            // CryndalRingtonePlayer handles the unique polyphonic ringtone so avoid double OS audio
-            setSound(null, null)
-            lockscreenVisibility = Notification.VISIBILITY_PUBLIC
-        }
-
         nm.createNotificationChannel(serviceChannel)
         nm.createNotificationChannel(messageChannel)
-        nm.createNotificationChannel(callChannel)
     }
 
     fun hasNotificationPermission(context: Context): Boolean {
@@ -97,12 +88,7 @@ object CryndalNotificationHelper {
         val openIntent = Intent(context, MainActivity::class.java).apply {
             flags = Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
         }
-        val pi = PendingIntent.getActivity(
-            context,
-            0,
-            openIntent,
-            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
-        )
+        val pi = PendingIntent.getActivity(context, 0, openIntent, pendingIntentFlags())
         return NotificationCompat.Builder(context, CHANNEL_SERVICE)
             .setSmallIcon(R.drawable.ic_cryndal_notif)
             .setContentTitle("Cryndal Chat is Active")
@@ -134,7 +120,7 @@ object CryndalNotificationHelper {
             context,
             peerId.hashCode(),
             openIntent,
-            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+            pendingIntentFlags()
         )
 
         val notif = NotificationCompat.Builder(context, CHANNEL_MESSAGES)
@@ -151,78 +137,6 @@ object CryndalNotificationHelper {
 
         runCatching {
             NotificationManagerCompat.from(context).notify(peerId.hashCode(), notif)
-        }
-    }
-
-    fun showIncomingCallNotification(
-        context: Context,
-        peerId: String,
-        callerName: String,
-        notificationsEnabled: Boolean = true
-    ) {
-        if (!notificationsEnabled) return
-        if (!hasNotificationPermission(context)) return
-        ensureChannels(context)
-
-        val openIntent = Intent(context, MainActivity::class.java).apply {
-            flags = Intent.FLAG_ACTIVITY_NEW_TASK or
-                Intent.FLAG_ACTIVITY_SINGLE_TOP or
-                Intent.FLAG_ACTIVITY_CLEAR_TOP
-            putExtra(EXTRA_OPEN_PEER_ID, peerId)
-            putExtra(EXTRA_OPEN_CALL, true)
-        }
-        val fullScreenPi = PendingIntent.getActivity(
-            context,
-            NOTIF_ID_CALL,
-            openIntent,
-            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
-        )
-
-        val acceptIntent = Intent(context, CryndalCallActionReceiver::class.java).apply {
-            action = CryndalCallActionReceiver.ACTION_ACCEPT_CALL
-            putExtra(EXTRA_OPEN_PEER_ID, peerId)
-        }
-        val acceptPi = PendingIntent.getBroadcast(
-            context,
-            NOTIF_ID_CALL + 1,
-            acceptIntent,
-            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
-        )
-
-        val declineIntent = Intent(context, CryndalCallActionReceiver::class.java).apply {
-            action = CryndalCallActionReceiver.ACTION_DECLINE_CALL
-            putExtra(EXTRA_OPEN_PEER_ID, peerId)
-        }
-        val declinePi = PendingIntent.getBroadcast(
-            context,
-            NOTIF_ID_CALL + 2,
-            declineIntent,
-            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
-        )
-
-        val notif = NotificationCompat.Builder(context, CHANNEL_CALLS)
-            .setSmallIcon(R.drawable.ic_cryndal_notif)
-            .setContentTitle(callerName.ifBlank { "Cryndal Friend" })
-            .setContentText("Incoming encrypted voice call")
-            .setAutoCancel(false)
-            .setOngoing(true)
-            .setVisibility(NotificationCompat.VISIBILITY_PUBLIC)
-            .setContentIntent(fullScreenPi)
-            .setFullScreenIntent(fullScreenPi, true)
-            .addAction(R.drawable.ic_cryndal_notif, "Decline", declinePi)
-            .addAction(R.drawable.ic_cryndal_notif, "Answer", acceptPi)
-            .setPriority(NotificationCompat.PRIORITY_MAX)
-            .setCategory(NotificationCompat.CATEGORY_CALL)
-            .build()
-
-        runCatching {
-            NotificationManagerCompat.from(context).notify(NOTIF_ID_CALL, notif)
-        }
-    }
-
-    fun cancelCallNotification(context: Context) {
-        runCatching {
-            NotificationManagerCompat.from(context).cancel(NOTIF_ID_CALL)
         }
     }
 }

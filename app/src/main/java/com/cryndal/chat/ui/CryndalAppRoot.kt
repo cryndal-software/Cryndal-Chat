@@ -1,9 +1,6 @@
 package com.cryndal.chat.ui
 
 import android.net.Uri
-import androidx.compose.animation.AnimatedVisibility
-import androidx.compose.animation.fadeIn
-import androidx.compose.animation.fadeOut
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Row
@@ -43,7 +40,6 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
-import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalContext
@@ -63,11 +59,8 @@ import androidx.navigation.compose.currentBackStackEntryAsState
 import androidx.navigation.compose.rememberNavController
 import androidx.navigation.navArgument
 import com.cryndal.chat.R
-import com.cryndal.chat.p2p.CallState
 import com.cryndal.chat.ui.components.ConnectPeerSheet
 import com.cryndal.chat.ui.components.InAppUpdateDialog
-import com.cryndal.chat.ui.components.IncomingCallBanner
-import com.cryndal.chat.ui.screens.CallScreen
 import com.cryndal.chat.ui.screens.ChatScreen
 import com.cryndal.chat.ui.screens.ChatsScreen
 import com.cryndal.chat.ui.screens.DiscoveryScreen
@@ -97,21 +90,18 @@ private data class NavTab(
 fun CryndalAppRoot(
     viewModel: CryndalViewModel,
     pendingOpenPeerId: String? = null,
-    pendingOpenCall: Boolean = false,
-    onConsumedOpenPeerId: () -> Unit = {},
-    onConsumedOpenCall: () -> Unit = {}
+    onConsumedOpenPeerId: () -> Unit = {}
 ) {
     val context = LocalContext.current
     val identity by viewModel.localIdentity.collectAsStateWithLifecycle()
     val peers by viewModel.peers.collectAsStateWithLifecycle()
     val vaultFiles by viewModel.vaultFiles.collectAsStateWithLifecycle()
-    val callLogs by viewModel.callLogs.collectAsStateWithLifecycle()
     val nodeStatus by viewModel.nodeStatus.collectAsStateWithLifecycle()
     val discoveredPeers by viewModel.discoveredPeers.collectAsStateWithLifecycle()
     val connectedPeerIds by viewModel.connectedPeerIds.collectAsStateWithLifecycle()
-    val callState by viewModel.callState.collectAsStateWithLifecycle()
-    val localAudioLevel by viewModel.localAudioLevel.collectAsStateWithLifecycle()
-    val remoteAudioLevel by viewModel.remoteAudioLevel.collectAsStateWithLifecycle()
+    val typingPeerIds by viewModel.typingPeerIds.collectAsStateWithLifecycle()
+    val playingVoiceMsgId by viewModel.playingVoiceMsgId.collectAsStateWithLifecycle()
+    val isRecordingVoice by viewModel.isRecordingVoice.collectAsStateWithLifecycle()
     val isConnecting by viewModel.isConnecting.collectAsStateWithLifecycle()
     val updateState by viewModel.updateState.collectAsStateWithLifecycle()
 
@@ -156,18 +146,6 @@ fun CryndalAppRoot(
     val navBackStackEntry by navController.currentBackStackEntryAsState()
     val currentDestination = navBackStackEntry?.destination
     val isInDetailChat = currentDestination?.route?.startsWith("chat/") == true
-
-    var showFullScreenIncomingCall by remember { mutableStateOf(false) }
-
-    LaunchedEffect(pendingOpenCall, callState) {
-        if (pendingOpenCall && callState is CallState.IncomingRinging) {
-            showFullScreenIncomingCall = true
-            onConsumedOpenCall()
-        } else if (callState !is CallState.IncomingRinging) {
-            showFullScreenIncomingCall = false
-            if (pendingOpenCall) onConsumedOpenCall()
-        }
-    }
 
     LaunchedEffect(pendingOpenPeerId, currentIdentity.isInitialized) {
         if (!pendingOpenPeerId.isNullOrBlank()) {
@@ -337,16 +315,29 @@ fun CryndalAppRoot(
                             IdentityScreen(
                                 identity = currentIdentity,
                                 nodeStatus = nodeStatus,
-                                callLogs = callLogs,
+                                activeRelays = viewModel.getActiveRelays(),
+                                cacheSizeBytes = viewModel.getCacheSizeBytes(),
+                                peerCount = peers.size,
+                                sharedFilesCount = vaultFiles.size,
+                                shareableToken = viewModel.buildShareableNodeToken(),
                                 updateState = updateState,
                                 onCompressAvatar = { uri -> viewModel.compressAvatarFromUri(context, uri) },
                                 onSaveProfile = { name, bio, avatar -> viewModel.updateProfile(name, bio, avatar) },
                                 onUpdatePhone = { phone, dialCode -> viewModel.updatePhoneNumber(phone, dialCode) },
+                                onFeedback = { msg -> viewModel.postFeedback(msg) },
                                 onSetNotifications = { viewModel.setNotificationsEnabled(it) },
                                 onSetBackgroundService = { viewModel.setBackgroundServiceEnabled(it) },
                                 onSetAutoDiscovery = { viewModel.setAutoDiscovery(it) },
                                 onSetOfflineMesh = { viewModel.setOfflineMesh(it) },
                                 onSetWanRendezvous = { viewModel.setWanRendezvous(it) },
+                                onSetSendReadReceipts = { viewModel.setSendReadReceipts(it) },
+                                onSetSendTypingIndicators = { viewModel.setSendTypingIndicators(it) },
+                                onSetDefaultDisappearMs = { viewModel.setDefaultDisappearMs(it) },
+                                onSetCustomRelays = { viewModel.setCustomRelays(it) },
+                                onSetNtfyEnabled = { viewModel.setNtfyEnabled(it) },
+                                onSetNtfyServerUrl = { viewModel.setNtfyServerUrl(it) },
+                                onResetNtfyTopic = { viewModel.resetNtfyTopic() },
+                                onClearCache = { viewModel.clearMediaCache() },
                                 onSetThemeMode = { viewModel.setThemeMode(it) },
                                 onCheckForUpdates = { viewModel.checkForUpdatesManual() },
                                 onSaveUpdateSource = { viewModel.setUpdateSource(it) },
@@ -363,6 +354,7 @@ fun CryndalAppRoot(
                             val peer by viewModel.observePeer(peerId).collectAsStateWithLifecycle(initialValue = null)
                             val messages by viewModel.observeMessages(peerId).collectAsStateWithLifecycle(initialValue = emptyList())
                             val isOnline = connectedPeerIds.contains(peerId)
+                            val isPeerTyping = typingPeerIds.contains(peerId)
 
                             LaunchedEffect(peerId, messages.size) {
                                 viewModel.markPeerRead(peerId)
@@ -372,14 +364,28 @@ fun CryndalAppRoot(
                                 peer = peer,
                                 messages = messages,
                                 isOnline = isOnline,
+                                isPeerTyping = isPeerTyping,
+                                isRecordingVoice = isRecordingVoice,
+                                playingVoiceMsgId = playingVoiceMsgId,
                                 hasMeshNeighbors = connectedPeerIds.isNotEmpty(),
                                 isConnecting = isConnecting,
                                 relayConnected = nodeStatus.relayCount > 0,
                                 onBack = { navController.popBackStack() },
                                 onChatOpened = { viewModel.onChatOpened(peerId) },
-                                onSendMessage = { text -> viewModel.sendMessage(peerId, text) },
+                                onTyping = { viewModel.sendTyping(peerId) },
+                                onSendMessage = { text, replyToId, replyToPreview, replyToSender ->
+                                    viewModel.sendMessage(peerId, text, replyToId, replyToPreview, replyToSender)
+                                },
                                 onSendFileUri = { uri -> viewModel.sendPickedFile(context, peerId, uri) },
-                                onStartCall = { viewModel.startVoiceCall(peerId) },
+                                onStartVoiceRecording = { viewModel.startVoiceNoteRecording() },
+                                onStopAndSendVoice = { viewModel.stopAndSendVoiceNote(peerId) },
+                                onCancelVoiceRecording = { viewModel.cancelVoiceNoteRecording() },
+                                onToggleVoicePlayback = { msgId, path -> viewModel.toggleVoiceNotePlayback(msgId, path) },
+                                onEditMessage = { msgId, newText -> viewModel.editMessage(peerId, msgId, newText) },
+                                onDeleteMessage = { msgId -> viewModel.deleteMessage(peerId, msgId) },
+                                onToggleReaction = { msgId, emoji -> viewModel.toggleReaction(peerId, msgId, emoji) },
+                                onTogglePin = { msgId, pinned -> viewModel.togglePinMessage(peerId, msgId, pinned) },
+                                onSetDisappearTimer = { durationMs -> viewModel.setDisappearTimer(peerId, durationMs) },
                                 onToggleVerified = { verified -> viewModel.setPeerVerified(peerId, verified) },
                                 onReconnectPeer = { p -> viewModel.reconnectSavedPeer(p) },
                                 onOpenVaultFile = { path, mime ->
@@ -394,71 +400,6 @@ fun CryndalAppRoot(
             }
         }
 
-        val callMicLauncher = androidx.activity.compose.rememberLauncherForActivityResult(
-            contract = androidx.activity.result.contract.ActivityResultContracts.RequestPermission()
-        ) { granted ->
-            if (granted) {
-                viewModel.acceptCall()
-            } else {
-                viewModel.postFeedback("Microphone permission is needed to answer voice calls.")
-            }
-        }
-        val acceptWithMicCheck = {
-            val hasMic = androidx.core.content.ContextCompat.checkSelfPermission(
-                context,
-                android.Manifest.permission.RECORD_AUDIO
-            ) == android.content.pm.PackageManager.PERMISSION_GRANTED
-            if (hasMic) {
-                viewModel.acceptCall()
-            } else {
-                callMicLauncher.launch(android.Manifest.permission.RECORD_AUDIO)
-            }
-        }
-
-        val incoming = callState as? CallState.IncomingRinging
-        if (incoming != null && !showFullScreenIncomingCall) {
-            Box(
-                modifier = Modifier
-                    .align(Alignment.TopCenter)
-                    .windowInsetsPadding(WindowInsets.safeDrawing)
-            ) {
-                IncomingCallBanner(
-                    callState = incoming,
-                    onAccept = acceptWithMicCheck,
-                    onDecline = { viewModel.declineCall() }
-                )
-            }
-        }
-
-        val activeCallPeerId = when (val cs = callState) {
-            is CallState.OutgoingRinging -> cs.peerId
-            is CallState.IncomingRinging -> cs.peerId
-            is CallState.Active -> cs.peerId
-            CallState.Idle -> ""
-        }
-        val activeCallAvatar = remember(activeCallPeerId, peers) {
-            peers.firstOrNull { it.peerId == activeCallPeerId }?.avatarB64.orEmpty()
-        }
-
-        AnimatedVisibility(
-            visible = callState is CallState.OutgoingRinging ||
-                callState is CallState.Active ||
-                (callState is CallState.IncomingRinging && showFullScreenIncomingCall),
-            enter = fadeIn(),
-            exit = fadeOut()
-        ) {
-            CallScreen(
-                callState = callState,
-                peerAvatarB64 = activeCallAvatar,
-                localAudioLevel = localAudioLevel,
-                remoteAudioLevel = remoteAudioLevel,
-                onAccept = acceptWithMicCheck,
-                onDecline = { viewModel.declineCall() },
-                onEndCall = { viewModel.endCall() },
-                onToggleMute = { viewModel.toggleMute() },
-                onToggleSpeaker = { viewModel.toggleSpeaker() }
-            )
-        }
 
         if (showConnectSheet) {
             ConnectPeerSheet(

@@ -5,9 +5,9 @@
     <string name="nav_vault">Files</string>
     <string name="nav_identity">Profile</string>
     <string name="e2ee_badge_label">Private &amp; Encrypted</string>
-    <string name="serverless_badge_label">No Central Server</string>
+    <string name="serverless_badge_label">Open-Source E2EE</string>
     <string name="onboarding_title">Cryndal Chat</string>
-    <string name="onboarding_subtitle">Private, serverless messaging, calls &amp; file sharing. Works offline nearby via Bluetooth or Wi-Fi, and worldwide with friends.</string>
+    <string name="onboarding_subtitle">Private, open-source encrypted messaging, voice notes &amp; file sharing. Works offline nearby via Bluetooth or Wi-Fi, and worldwide with friends.</string>
     <string name="onboarding_alias_label">Your Name</string>
     <string name="onboarding_alias_hint">e.g., Mamun, Nova, Atlas</string>
     <string name="onboarding_bio_label">Bio / About (Optional)</string>
@@ -19,5 +19,10 @@
     <string name="empty_chats_subtitle">Find friends nearby without internet via Bluetooth or Wi-Fi, or add someone anywhere using their phone number.</string>
     <string name="open_radar_cta">Find Nearby Friends</string>
     <string name="connect_direct_cta">Add Friend by Phone</string>
-    <string name="mic_permission_rationale">Microphone access is needed for private voice calls.</string>
+    <string name="mic_permission_rationale">Microphone access is needed to record encrypted voice notes.</string>
+    <string name="about_brand_name">Cryndal Software</string>
+    <string name="about_developed_by">Cryndal Chat developed by Cryndal Software</string>
+    <string name="about_source_repo">cryndal-software/Cryndal-Chat-experimental</string>
+    <string name="about_source_url">https://github.com/cryndal-software/Cryndal-Chat-experimental</string>
+    <string name="about_bug_report_email">report.cryndal@gmail.com</string>
 </resources>

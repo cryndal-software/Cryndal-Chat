@@ -6,14 +6,13 @@ import androidx.room.Room
 import androidx.room.RoomDatabase
 
 @Database(
-    entities = [PeerEntity::class, MessageEntity::class, CallLogEntity::class],
-    version = 4,
+    entities = [PeerEntity::class, MessageEntity::class],
+    version = 5,
     exportSchema = false
 )
 abstract class CryndalDatabase : RoomDatabase() {
     abstract fun peerDao(): PeerDao
     abstract fun messageDao(): MessageDao
-    abstract fun callLogDao(): CallLogDao
 
     companion object {
         @Volatile

@@ -18,7 +18,6 @@ import kotlinx.coroutines.flow.MutableStateFlow
 class MainActivity : ComponentActivity() {
 
     private val pendingOpenPeerId = MutableStateFlow<String?>(null)
-    private val pendingOpenCall = MutableStateFlow(false)
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -28,17 +27,14 @@ class MainActivity : ComponentActivity() {
             val cryndalViewModel: CryndalViewModel = viewModel()
             val identity by cryndalViewModel.localIdentity.collectAsStateWithLifecycle()
             val openPeerId by pendingOpenPeerId.collectAsStateWithLifecycle()
-            val openCall by pendingOpenCall.collectAsStateWithLifecycle()
 
             CryndalChatTheme(
-                themeMode = identity?.themeMode ?: ThemeMode.DARK
+                themeMode = identity?.themeMode ?: ThemeMode.SYSTEM
             ) {
                 CryndalAppRoot(
                     viewModel = cryndalViewModel,
                     pendingOpenPeerId = openPeerId,
-                    pendingOpenCall = openCall,
-                    onConsumedOpenPeerId = { pendingOpenPeerId.value = null },
-                    onConsumedOpenCall = { pendingOpenCall.value = false }
+                    onConsumedOpenPeerId = { pendingOpenPeerId.value = null }
                 )
             }
         }
@@ -54,9 +50,6 @@ class MainActivity : ComponentActivity() {
         val peerId = intent?.getStringExtra(CryndalNotificationHelper.EXTRA_OPEN_PEER_ID)
         if (!peerId.isNullOrBlank()) {
             pendingOpenPeerId.value = peerId
-        }
-        if (intent?.getBooleanExtra(CryndalNotificationHelper.EXTRA_OPEN_CALL, false) == true) {
-            pendingOpenCall.value = true
         }
     }
 }

@@ -11,16 +11,12 @@ object PacketType {
     const val FILE_META: Byte = 3
     const val FILE_CHUNK: Byte = 4
     const val FILE_COMPLETE: Byte = 5
-    const val CALL_INVITE: Byte = 6
-    const val CALL_ACCEPT: Byte = 7
-    const val CALL_DECLINE: Byte = 8
-    const val CALL_END: Byte = 9
-    const val VOICE_FRAME: Byte = 10
     const val PING: Byte = 11
     const val PONG: Byte = 12
     const val MESH_ENVELOPE: Byte = 13
     const val MSG_ACK: Byte = 14
     const val PROFILE_SYNC: Byte = 15
+    const val CHAT_ACTION: Byte = 16 // Reactions, Edit, Delete, Read Receipt (SEEN), Typing
 }
 
 data class P2pFrame(

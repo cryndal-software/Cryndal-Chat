@@ -59,6 +59,7 @@ object OemBackgroundHelper {
         manufacturer.contains("samsung")
 
     fun isIgnoringBatteryOptimizations(context: Context): Boolean {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.M) return true
         val pm = context.getSystemService(Context.POWER_SERVICE) as? PowerManager ?: return false
         return runCatching { pm.isIgnoringBatteryOptimizations(context.packageName) }.getOrDefault(false)
     }
@@ -122,6 +123,10 @@ object OemBackgroundHelper {
     }
 
     fun requestIgnoreBatteryOptimization(context: Context) {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.M) {
+            openAppDetails(context)
+            return
+        }
         val pkgUri = Uri.fromParts("package", context.packageName, null)
         val directIntent = Intent(Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS, pkgUri).apply {
             addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)

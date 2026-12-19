@@ -35,12 +35,12 @@ import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.ArrowDropDown
-import androidx.compose.material.icons.filled.Call
-import androidx.compose.material.icons.filled.CallEnd
 import androidx.compose.material.icons.filled.CameraAlt
 import androidx.compose.material.icons.filled.CheckCircle
+import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Info
 import androidx.compose.material.icons.filled.Lock
+import androidx.compose.material.icons.filled.OpenInNew
 import androidx.compose.material.icons.filled.Phone
 import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.filled.SystemUpdate
@@ -85,12 +85,14 @@ import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.window.Dialog
+import androidx.compose.ui.window.DialogProperties
+import coil.compose.AsyncImage
 import com.cryndal.chat.BuildConfig
 import com.cryndal.chat.crypto.CountryDialCode
 import com.cryndal.chat.crypto.InternationalCountryCodes
 import com.cryndal.chat.data.local.PeerEntity
 import com.cryndal.chat.data.local.TransportMode
-import com.cryndal.chat.p2p.CallState
 import com.cryndal.chat.update.AppUpdateState
 import com.cryndal.chat.update.UpdateReleaseInfo
 import java.io.File
@@ -395,7 +397,6 @@ fun PeerProfileSheet(
     peer: PeerEntity,
     isOnline: Boolean,
     onVerifySafety: () -> Unit,
-    onCall: () -> Unit,
     onDismiss: () -> Unit
 ) {
     ModalBottomSheet(
@@ -490,37 +491,19 @@ fun PeerProfileSheet(
                     }
                 }
             }
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(10.dp)
+            Button(
+                onClick = {
+                    onDismiss()
+                    onVerifySafety()
+                },
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(48.dp)
+                    .testTag("peer_profile_verify_button")
             ) {
-                OutlinedButton(
-                    onClick = {
-                        onDismiss()
-                        onVerifySafety()
-                    },
-                    modifier = Modifier
-                        .weight(1f)
-                        .height(48.dp)
-                        .testTag("peer_profile_verify_button")
-                ) {
-                    Text("Security Code")
-                }
-                Button(
-                    onClick = {
-                        onDismiss()
-                        onCall()
-                    },
-                    enabled = isOnline || peer.relayPubHex.length == 64,
-                    modifier = Modifier
-                        .weight(1f)
-                        .height(48.dp)
-                        .testTag("peer_profile_call_button")
-                ) {
-                    Icon(Icons.Filled.Call, contentDescription = null, modifier = Modifier.size(18.dp))
-                    Spacer(Modifier.width(6.dp))
-                    Text("Voice Call")
-                }
+                Icon(Icons.Filled.VerifiedUser, contentDescription = null, modifier = Modifier.size(18.dp))
+                Spacer(Modifier.width(8.dp))
+                Text("Verify Security Code")
             }
             Spacer(modifier = Modifier.height(14.dp))
         }
@@ -691,48 +674,11 @@ fun AnimatedRadarCanvas(
     }
 }
 
-@Composable
-fun VoiceWaveformCanvas(
-    localLevel: Float,
-    remoteLevel: Float,
-    modifier: Modifier = Modifier
-) {
-    val primary = MaterialTheme.colorScheme.primary
-    val secondary = MaterialTheme.colorScheme.secondary
-    val transition = rememberInfiniteTransition(label = "wave")
-    val phase by transition.animateFloat(
-        initialValue = 0f,
-        targetValue = 1f,
-        animationSpec = infiniteRepeatable(
-            animation = tween(900, easing = LinearEasing),
-            repeatMode = RepeatMode.Reverse
-        ),
-        label = "wave_phase"
-    )
-
-    Canvas(modifier = modifier) {
-        val barCount = 24
-        val spacing = size.width / (barCount * 1.6f)
-        val barW = spacing * 0.9f
-        val step = size.width / barCount
-        val energy = maxOf(localLevel, remoteLevel, 0.08f)
-
-        for (i in 0 until barCount) {
-            val centerDist = abs(i - barCount / 2f) / (barCount / 2f)
-            val envelope = (1f - centerDist * 0.65f)
-            val wave = 0.45f + 0.55f * abs(((i * 0.23f + phase) % 1f) - 0.5f) * 2f
-            val h = (size.height * energy * envelope * wave).coerceIn(10f, size.height)
-            val x = i * step + (step - barW) / 2f
-            val y = (size.height - h) / 2f
-            val color = if (i % 2 == 0) primary else secondary
-            drawRoundRect(
-                color = color.copy(alpha = 0.85f),
-                topLeft = Offset(x, y),
-                size = Size(barW, h),
-                cornerRadius = CornerRadius(barW / 2f, barW / 2f)
-            )
-        }
-    }
+fun formatDurationMs(durationMs: Long): String {
+    val totalSec = (durationMs / 1000L).coerceAtLeast(1L)
+    val mins = totalSec / 60L
+    val secs = totalSec % 60L
+    return "%d:%02d".format(mins, secs)
 }
 
 @OptIn(ExperimentalMaterial3Api::class)
@@ -941,74 +887,71 @@ fun SafetyVerifySheet(
 }
 
 @Composable
-fun IncomingCallBanner(
-    callState: CallState.IncomingRinging,
-    onAccept: () -> Unit,
-    onDecline: () -> Unit,
-    modifier: Modifier = Modifier
+fun FullscreenImageDialog(
+    file: File,
+    title: String,
+    onOpenExternal: () -> Unit,
+    onDismiss: () -> Unit
 ) {
-    Surface(
-        modifier = modifier
-            .fillMaxWidth()
-            .padding(horizontal = 16.dp, vertical = 8.dp),
-        shape = RoundedCornerShape(20.dp),
-        color = MaterialTheme.colorScheme.surfaceContainerHigh,
-        border = BorderStroke(1.5.dp, MaterialTheme.colorScheme.primary.copy(alpha = 0.7f)),
-        tonalElevation = 8.dp
+    Dialog(
+        onDismissRequest = onDismiss,
+        properties = DialogProperties(usePlatformDefaultWidth = false)
     ) {
-        Row(
+        Box(
             modifier = Modifier
-                .fillMaxWidth()
-                .padding(14.dp),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(12.dp)
+                .fillMaxSize()
+                .background(Color.Black.copy(alpha = 0.94f))
         ) {
-            PeerAvatar(name = callState.peerName, isOnline = true, size = 44.dp)
-            Column(modifier = Modifier.weight(1f)) {
-                Text(
-                    text = callState.peerName,
-                    style = MaterialTheme.typography.titleMedium,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis
-                )
-                Text(
-                    text = "Incoming Private Voice Call",
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.primary
-                )
-            }
-            Surface(
-                onClick = onDecline,
-                shape = CircleShape,
-                color = MaterialTheme.colorScheme.error,
+            AsyncImage(
+                model = file,
+                contentDescription = title,
+                contentScale = ContentScale.Fit,
                 modifier = Modifier
-                    .size(48.dp)
-                    .testTag("banner_decline_call_button")
+                    .fillMaxSize()
+                    .clickable(onClick = onDismiss)
+            )
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .align(Alignment.TopCenter)
+                    .padding(16.dp),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
             ) {
-                Box(contentAlignment = Alignment.Center) {
-                    Icon(
-                        imageVector = Icons.Filled.CallEnd,
-                        contentDescription = "Decline call",
-                        tint = Color.White,
-                        modifier = Modifier.size(22.dp)
-                    )
+                Surface(
+                    onClick = onDismiss,
+                    shape = CircleShape,
+                    color = Color.Black.copy(alpha = 0.55f),
+                    modifier = Modifier
+                        .size(48.dp)
+                        .testTag("image_preview_close_button")
+                ) {
+                    Box(contentAlignment = Alignment.Center) {
+                        Icon(
+                            imageVector = Icons.Filled.Close,
+                            contentDescription = "Close preview",
+                            tint = Color.White
+                        )
+                    }
                 }
-            }
-            Surface(
-                onClick = onAccept,
-                shape = CircleShape,
-                color = MaterialTheme.colorScheme.primary,
-                modifier = Modifier
-                    .size(48.dp)
-                    .testTag("banner_accept_call_button")
-            ) {
-                Box(contentAlignment = Alignment.Center) {
-                    Icon(
-                        imageVector = Icons.Filled.Call,
-                        contentDescription = "Accept call",
-                        tint = MaterialTheme.colorScheme.onPrimary,
-                        modifier = Modifier.size(22.dp)
-                    )
+                Surface(
+                    onClick = {
+                        onOpenExternal()
+                        onDismiss()
+                    },
+                    shape = CircleShape,
+                    color = Color.Black.copy(alpha = 0.55f),
+                    modifier = Modifier
+                        .size(48.dp)
+                        .testTag("image_preview_open_external_button")
+                ) {
+                    Box(contentAlignment = Alignment.Center) {
+                        Icon(
+                            imageVector = Icons.Filled.OpenInNew,
+                            contentDescription = "Open externally",
+                            tint = Color.White
+                        )
+                    }
                 }
             }
         }

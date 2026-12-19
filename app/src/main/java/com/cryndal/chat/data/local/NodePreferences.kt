@@ -6,6 +6,7 @@ import androidx.datastore.core.DataStore
 import androidx.datastore.preferences.core.Preferences
 import androidx.datastore.preferences.core.booleanPreferencesKey
 import androidx.datastore.preferences.core.edit
+import androidx.datastore.preferences.core.longPreferencesKey
 import androidx.datastore.preferences.core.stringPreferencesKey
 import androidx.datastore.preferences.preferencesDataStore
 import com.cryndal.chat.BuildConfig
@@ -42,8 +43,19 @@ data class LocalNodeIdentity(
     val notificationsEnabled: Boolean,
     val backgroundServiceEnabled: Boolean,
     val themeMode: ThemeMode,
-    val updateSource: String = BuildConfig.UPDATE_REPO
-)
+    val updateSource: String = BuildConfig.UPDATE_REPO.ifBlank { DEFAULT_UPDATE_REPO },
+    val customRelays: String = "",
+    val ntfyEnabled: Boolean = true,
+    val ntfyServerUrl: String = "https://ntfy.sh",
+    val ntfyTopic: String = "",
+    val sendReadReceipts: Boolean = true,
+    val sendTypingIndicators: Boolean = true,
+    val defaultDisappearMs: Long = DisappearTimers.OFF
+) {
+    companion object {
+        const val DEFAULT_UPDATE_REPO = "cryndal-software/Cryndal-Chat-experimental"
+    }
+}
 
 class NodePreferences(private val context: Context) {
 
@@ -64,6 +76,13 @@ class NodePreferences(private val context: Context) {
         val BACKGROUND_SERVICE = booleanPreferencesKey("background_service_enabled")
         val THEME_MODE = stringPreferencesKey("theme_mode")
         val UPDATE_SOURCE = stringPreferencesKey("update_source")
+        val CUSTOM_RELAYS = stringPreferencesKey("custom_relays")
+        val NTFY_ENABLED = booleanPreferencesKey("ntfy_enabled")
+        val NTFY_SERVER_URL = stringPreferencesKey("ntfy_server_url")
+        val NTFY_TOPIC = stringPreferencesKey("ntfy_topic")
+        val SEND_READ_RECEIPTS = booleanPreferencesKey("send_read_receipts")
+        val SEND_TYPING_INDICATORS = booleanPreferencesKey("send_typing_indicators")
+        val DEFAULT_DISAPPEAR_MS = longPreferencesKey("default_disappear_ms")
     }
 
     val nodeIdentityFlow: Flow<LocalNodeIdentity> = context.cryndalDataStore.data.map { prefs ->
@@ -95,26 +114,49 @@ class NodePreferences(private val context: Context) {
             notificationsEnabled = prefs[Keys.NOTIFICATIONS] ?: true,
             backgroundServiceEnabled = prefs[Keys.BACKGROUND_SERVICE] ?: true,
             themeMode = runCatching {
-                ThemeMode.valueOf(prefs[Keys.THEME_MODE] ?: ThemeMode.DARK.name)
-            }.getOrDefault(ThemeMode.DARK),
-            updateSource = (prefs[Keys.UPDATE_SOURCE] ?: "").ifBlank { BuildConfig.UPDATE_REPO }
+                ThemeMode.valueOf(prefs[Keys.THEME_MODE] ?: ThemeMode.SYSTEM.name)
+            }.getOrDefault(ThemeMode.SYSTEM),
+            updateSource = (prefs[Keys.UPDATE_SOURCE] ?: "")
+                .ifBlank { BuildConfig.UPDATE_REPO }
+                .ifBlank { LocalNodeIdentity.DEFAULT_UPDATE_REPO },
+            customRelays = prefs[Keys.CUSTOM_RELAYS] ?: "",
+            ntfyEnabled = prefs[Keys.NTFY_ENABLED] ?: true,
+            ntfyServerUrl = (prefs[Keys.NTFY_SERVER_URL] ?: "").ifBlank { "https://ntfy.sh" },
+            ntfyTopic = prefs[Keys.NTFY_TOPIC] ?: "",
+            sendReadReceipts = prefs[Keys.SEND_READ_RECEIPTS] ?: true,
+            sendTypingIndicators = prefs[Keys.SEND_TYPING_INDICATORS] ?: true,
+            defaultDisappearMs = prefs[Keys.DEFAULT_DISAPPEAR_MS] ?: DisappearTimers.OFF
         )
     }
 
+    private fun generateRandomNtfyTopic(): String =
+        "cryndal-" + UUID.randomUUID().toString().replace("-", "").take(20)
+
     suspend fun ensureKeyPairAndNodeId(): LocalNodeIdentity {
         val current = nodeIdentityFlow.first()
-        if (current.nodeId.isNotEmpty() && current.publicKeyB64.isNotEmpty() && current.privateKeyB64.isNotEmpty()) {
+        if (current.nodeId.isNotEmpty() &&
+            current.publicKeyB64.isNotEmpty() &&
+            current.privateKeyB64.isNotEmpty() &&
+            (!current.ntfyEnabled || current.ntfyTopic.isNotBlank())
+        ) {
             return current
         }
-        val keyPair = CryndalCrypto.generateEcKeyPair()
-        val pubB64 = CryndalCrypto.encodePublicKey(keyPair.public)
-        val privB64 = CryndalCrypto.encodePrivateKey(keyPair.private)
+        val keyPair = if (current.publicKeyB64.isEmpty() || current.privateKeyB64.isEmpty()) {
+            CryndalCrypto.generateEcKeyPair()
+        } else null
+        val pubB64 = keyPair?.let { CryndalCrypto.encodePublicKey(it.public) } ?: current.publicKeyB64
+        val privB64 = keyPair?.let { CryndalCrypto.encodePrivateKey(it.private) } ?: current.privateKeyB64
         val newNodeId = "crn-${UUID.randomUUID().toString().replace("-", "").take(12)}"
         context.cryndalDataStore.edit { prefs ->
             if (prefs[Keys.NODE_ID].isNullOrEmpty()) prefs[Keys.NODE_ID] = newNodeId
             if (prefs[Keys.PUBLIC_KEY].isNullOrEmpty()) prefs[Keys.PUBLIC_KEY] = pubB64
             if (prefs[Keys.PRIVATE_KEY].isNullOrEmpty()) prefs[Keys.PRIVATE_KEY] = privB64
-            if (prefs[Keys.THEME_MODE] == null) prefs[Keys.THEME_MODE] = ThemeMode.DARK.name
+            if (prefs[Keys.THEME_MODE] == null) prefs[Keys.THEME_MODE] = ThemeMode.SYSTEM.name
+            if (prefs[Keys.NTFY_ENABLED] == null) prefs[Keys.NTFY_ENABLED] = true
+            val isNtfyOn = prefs[Keys.NTFY_ENABLED] ?: true
+            if (isNtfyOn && prefs[Keys.NTFY_TOPIC].isNullOrBlank()) {
+                prefs[Keys.NTFY_TOPIC] = generateRandomNtfyTopic()
+            }
         }
         return nodeIdentityFlow.first()
     }
@@ -137,11 +179,7 @@ class NodePreferences(private val context: Context) {
         }
     }
 
-    suspend fun updateProfile(
-        displayName: String,
-        bio: String,
-        avatarB64: String
-    ) {
+    suspend fun updateProfile(displayName: String, bio: String, avatarB64: String) {
         context.cryndalDataStore.edit { prefs ->
             prefs[Keys.DISPLAY_NAME] = displayName.trim()
             prefs[Keys.BIO] = bio.trim()
@@ -150,9 +188,7 @@ class NodePreferences(private val context: Context) {
     }
 
     suspend fun updateDisplayName(displayName: String) {
-        context.cryndalDataStore.edit { prefs ->
-            prefs[Keys.DISPLAY_NAME] = displayName.trim()
-        }
+        context.cryndalDataStore.edit { prefs -> prefs[Keys.DISPLAY_NAME] = displayName.trim() }
     }
 
     suspend fun updatePhoneNumber(phoneNumber: String, countryDialCode: String) {
@@ -163,45 +199,65 @@ class NodePreferences(private val context: Context) {
     }
 
     suspend fun setAutoDiscovery(enabled: Boolean) {
-        context.cryndalDataStore.edit { prefs ->
-            prefs[Keys.AUTO_DISCOVERY] = enabled
-        }
+        context.cryndalDataStore.edit { prefs -> prefs[Keys.AUTO_DISCOVERY] = enabled }
     }
 
     suspend fun setWanRendezvous(enabled: Boolean) {
-        context.cryndalDataStore.edit { prefs ->
-            prefs[Keys.WAN_RENDEZVOUS] = enabled
-        }
+        context.cryndalDataStore.edit { prefs -> prefs[Keys.WAN_RENDEZVOUS] = enabled }
     }
 
     suspend fun setOfflineMesh(enabled: Boolean) {
-        context.cryndalDataStore.edit { prefs ->
-            prefs[Keys.OFFLINE_MESH] = enabled
-        }
+        context.cryndalDataStore.edit { prefs -> prefs[Keys.OFFLINE_MESH] = enabled }
     }
 
     suspend fun setNotificationsEnabled(enabled: Boolean) {
-        context.cryndalDataStore.edit { prefs ->
-            prefs[Keys.NOTIFICATIONS] = enabled
-        }
+        context.cryndalDataStore.edit { prefs -> prefs[Keys.NOTIFICATIONS] = enabled }
     }
 
     suspend fun setBackgroundServiceEnabled(enabled: Boolean) {
-        context.cryndalDataStore.edit { prefs ->
-            prefs[Keys.BACKGROUND_SERVICE] = enabled
-        }
+        context.cryndalDataStore.edit { prefs -> prefs[Keys.BACKGROUND_SERVICE] = enabled }
     }
 
     suspend fun setThemeMode(mode: ThemeMode) {
-        context.cryndalDataStore.edit { prefs ->
-            prefs[Keys.THEME_MODE] = mode.name
-        }
+        context.cryndalDataStore.edit { prefs -> prefs[Keys.THEME_MODE] = mode.name }
     }
 
     suspend fun setUpdateSource(source: String) {
+        context.cryndalDataStore.edit { prefs -> prefs[Keys.UPDATE_SOURCE] = source.trim() }
+    }
+
+    suspend fun setCustomRelays(rawUrls: String) {
+        context.cryndalDataStore.edit { prefs -> prefs[Keys.CUSTOM_RELAYS] = rawUrls.trim() }
+    }
+
+    suspend fun setNtfyEnabled(enabled: Boolean) {
         context.cryndalDataStore.edit { prefs ->
-            prefs[Keys.UPDATE_SOURCE] = source.trim()
+            prefs[Keys.NTFY_ENABLED] = enabled
+            if (enabled && prefs[Keys.NTFY_TOPIC].isNullOrBlank()) {
+                prefs[Keys.NTFY_TOPIC] = generateRandomNtfyTopic()
+            }
         }
+    }
+
+    suspend fun setNtfyServerUrl(url: String) {
+        val clean = url.trim().trimEnd('/').ifBlank { "https://ntfy.sh" }
+        context.cryndalDataStore.edit { prefs -> prefs[Keys.NTFY_SERVER_URL] = clean }
+    }
+
+    suspend fun resetNtfyTopic() {
+        context.cryndalDataStore.edit { prefs -> prefs[Keys.NTFY_TOPIC] = generateRandomNtfyTopic() }
+    }
+
+    suspend fun setSendReadReceipts(enabled: Boolean) {
+        context.cryndalDataStore.edit { prefs -> prefs[Keys.SEND_READ_RECEIPTS] = enabled }
+    }
+
+    suspend fun setSendTypingIndicators(enabled: Boolean) {
+        context.cryndalDataStore.edit { prefs -> prefs[Keys.SEND_TYPING_INDICATORS] = enabled }
+    }
+
+    suspend fun setDefaultDisappearMs(durationMs: Long) {
+        context.cryndalDataStore.edit { prefs -> prefs[Keys.DEFAULT_DISAPPEAR_MS] = durationMs }
     }
 
     suspend fun rotateIdentityKeys() {

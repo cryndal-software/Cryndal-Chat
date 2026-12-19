@@ -22,32 +22,6 @@ data class DiscoveredPeer(
     val fingerprintPrefix: String = ""
 )
 
-sealed interface CallState {
-    data object Idle : CallState
-    data class OutgoingRinging(
-        val peerId: String,
-        val peerName: String,
-        val callId: String
-    ) : CallState
-
-    data class IncomingRinging(
-        val peerId: String,
-        val peerName: String,
-        val callId: String
-    ) : CallState
-
-    data class Active(
-        val peerId: String,
-        val peerName: String,
-        val callId: String,
-        val startedAtMillis: Long,
-        val isMuted: Boolean = false,
-        val isSpeakerOn: Boolean = false,
-        val localAudioLevel: Float = 0f,
-        val remoteAudioLevel: Float = 0f
-    ) : CallState
-}
-
 data class NodeStatus(
     val isListening: Boolean = false,
     val tcpPort: Int = 0,
@@ -63,6 +37,7 @@ data class NodeStatus(
     val wifiDirectActive: Boolean = false,
     val meshRelayedCount: Int = 0,
     val activeSessionCount: Int = 0,
+    val ntfyActive: Boolean = false,
     val statusMessage: String = "Initializing P2P node..."
 )
 
@@ -79,7 +54,8 @@ object CryndalInviteToken {
         publicUdpPort: Int,
         identityPubKeyB64: String,
         relayPubHex: String,
-        bio: String = ""
+        bio: String = "",
+        ntfyTopic: String = ""
     ): String {
         val json = JSONObject().apply {
             put("id", nodeId)
@@ -96,6 +72,9 @@ object CryndalInviteToken {
             }
             if (bio.isNotEmpty()) {
                 put("bio", bio.take(120))
+            }
+            if (ntfyTopic.isNotEmpty()) {
+                put("ntfy", ntfyTopic)
             }
         }.toString()
         val encoded = Base64.encodeToString(
@@ -115,7 +94,8 @@ object CryndalInviteToken {
         val identityPubKeyB64: String?,
         val relayPubHex: String?,
         val bio: String = "",
-        val avatarB64: String = ""
+        val avatarB64: String = "",
+        val ntfyTopic: String = ""
     )
 
     fun parse(input: String): ParsedInvite? {
@@ -151,7 +131,8 @@ object CryndalInviteToken {
                     identityPubKeyB64 = idPub,
                     relayPubHex = rPub,
                     bio = obj.optString("bio", ""),
-                    avatarB64 = obj.optString("ava", "")
+                    avatarB64 = obj.optString("ava", ""),
+                    ntfyTopic = obj.optString("ntfy", "")
                 )
             }.getOrNull()
         }

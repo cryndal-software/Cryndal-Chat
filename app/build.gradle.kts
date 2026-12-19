@@ -14,10 +14,10 @@ android {
 
   defaultConfig {
     applicationId = "com.cryndal.chat"
-    minSdk = 24
+    minSdk = 21
     targetSdk = 36
     versionCode = 5
-    versionName = "1.0.3.1"
+    versionName = "1.1"
     val updateRepo = (System.getenv("CRYNDAL_UPDATE_REPO") ?: "").replace("\"", "\\\"")
     buildConfigField("String", "UPDATE_REPO", "\"$updateRepo\"")
 
@@ -51,8 +51,9 @@ android {
 
   buildTypes {
     release {
-      isCrunchPngs = false
-      isMinifyEnabled = false
+      isCrunchPngs = true
+      isMinifyEnabled = true
+      isShrinkResources = true
       proguardFiles(getDefaultProguardFile("proguard-android-optimize.txt"), "proguard-rules.pro")
       // Do not remove or modify this signingConfig assignment. It is necessary for Android apps in
       // AI Studio.

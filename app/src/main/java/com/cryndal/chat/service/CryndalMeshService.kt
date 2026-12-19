@@ -185,7 +185,11 @@ class CryndalMeshService : Service() {
             )
             val am = getSystemService(Context.ALARM_SERVICE) as AlarmManager
             val triggerAt = SystemClock.elapsedRealtime() + 2500L
-            am.setAndAllowWhileIdle(AlarmManager.ELAPSED_REALTIME_WAKEUP, triggerAt, pi)
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+                am.setAndAllowWhileIdle(AlarmManager.ELAPSED_REALTIME_WAKEUP, triggerAt, pi)
+            } else {
+                am.set(AlarmManager.ELAPSED_REALTIME_WAKEUP, triggerAt, pi)
+            }
         }
     }
 }

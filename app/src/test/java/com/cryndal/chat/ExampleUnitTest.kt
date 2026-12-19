@@ -219,4 +219,24 @@ class ExampleUnitTest {
             AppUpdateManager.normalizeGitHubRepoOrUrl("https://example.com/update.json")
         )
     }
+
+    @Test
+    fun custom_nostr_relays_and_reactions_helpers_work() {
+        val parsed = DecentralizedRendezvous.parseCustomRelays(
+            "wss://relay.example.com/, http://insecure.local\nwss://my.relay.net; invalid, wss://relay.example.com"
+        )
+        assertEquals(listOf("wss://relay.example.com", "wss://my.relay.net"), parsed)
+
+        val r1 = com.cryndal.chat.data.local.ReactionsHelper.toggle("", "me", "👍")
+        assertEquals("👍", com.cryndal.chat.data.local.ReactionsHelper.parse(r1)["me"])
+        val r2 = com.cryndal.chat.data.local.ReactionsHelper.set(r1, "peer", "❤️")
+        assertEquals(2, com.cryndal.chat.data.local.ReactionsHelper.parse(r2).size)
+        val r3 = com.cryndal.chat.data.local.ReactionsHelper.toggle(r2, "me", "👍")
+        assertEquals(null, com.cryndal.chat.data.local.ReactionsHelper.parse(r3)["me"])
+        assertEquals("❤️", com.cryndal.chat.data.local.ReactionsHelper.parse(r3)["peer"])
+
+        assertEquals("1 hour", com.cryndal.chat.data.local.DisappearTimers.label(com.cryndal.chat.data.local.DisappearTimers.ONE_HOUR))
+        assertEquals("24 hours", com.cryndal.chat.data.local.DisappearTimers.label(com.cryndal.chat.data.local.DisappearTimers.ONE_DAY))
+        assertEquals("Off", com.cryndal.chat.data.local.DisappearTimers.label(0L))
+    }
 }

@@ -26,6 +26,12 @@ interface PeerDao {
     @Query("UPDATE peers SET isVerified = :verified WHERE peerId = :peerId")
     suspend fun setVerified(peerId: String, verified: Boolean)
 
+    @Query("UPDATE peers SET disappearAfterMs = :durationMs WHERE peerId = :peerId")
+    suspend fun setDisappearTimer(peerId: String, durationMs: Long)
+
+    @Query("UPDATE peers SET ntfyTopic = :topic WHERE peerId = :peerId")
+    suspend fun updateNtfyTopic(peerId: String, topic: String)
+
     @Query("DELETE FROM peers WHERE peerId = :peerId")
     suspend fun deletePeer(peerId: String)
 
@@ -35,10 +41,10 @@ interface PeerDao {
 
 @Dao
 interface MessageDao {
-    @Query("SELECT * FROM messages WHERE peerId = :peerId ORDER BY timestamp ASC")
-    fun observeMessagesForPeer(peerId: String): Flow<List<MessageEntity>>
+    @Query("SELECT * FROM messages WHERE peerId = :peerId AND (expiresAt = 0 OR expiresAt > :nowMs) ORDER BY timestamp ASC")
+    fun observeMessagesForPeer(peerId: String, nowMs: Long = System.currentTimeMillis()): Flow<List<MessageEntity>>
 
-    @Query("SELECT * FROM messages WHERE type = 'FILE' ORDER BY timestamp DESC")
+    @Query("SELECT * FROM messages WHERE type = 'FILE' AND isDeleted = 0 ORDER BY timestamp DESC")
     fun observeAllFiles(): Flow<List<MessageEntity>>
 
     @Query("SELECT * FROM messages WHERE fileId = :fileId LIMIT 1")
@@ -47,10 +53,10 @@ interface MessageDao {
     @Query("SELECT * FROM messages WHERE id = :id LIMIT 1")
     suspend fun getMessageById(id: String): MessageEntity?
 
-    @Query("SELECT * FROM messages WHERE peerId = :peerId AND isOutgoing = 1 AND type = 'TEXT' AND deliveryStatus != 'DELIVERED' ORDER BY timestamp ASC")
+    @Query("SELECT * FROM messages WHERE peerId = :peerId AND isOutgoing = 1 AND (type = 'TEXT' OR type = 'VOICE_NOTE') AND isDeleted = 0 AND deliveryStatus != 'DELIVERED' AND deliveryStatus != 'SEEN' ORDER BY timestamp ASC")
     suspend fun getPendingMessagesForPeer(peerId: String): List<MessageEntity>
 
-    @Query("SELECT * FROM messages WHERE isOutgoing = 1 AND type = 'TEXT' AND deliveryStatus = 'QUEUED' ORDER BY timestamp ASC")
+    @Query("SELECT * FROM messages WHERE isOutgoing = 1 AND (type = 'TEXT' OR type = 'VOICE_NOTE') AND isDeleted = 0 AND deliveryStatus = 'QUEUED' ORDER BY timestamp ASC")
     suspend fun getAllQueuedMessages(): List<MessageEntity>
 
     @Insert(onConflict = OnConflictStrategy.REPLACE)
@@ -58,6 +64,27 @@ interface MessageDao {
 
     @Query("UPDATE messages SET deliveryStatus = :status WHERE id = :messageId")
     suspend fun updateDeliveryStatus(messageId: String, status: String)
+
+    @Query("UPDATE messages SET deliveryStatus = 'SEEN' WHERE peerId = :peerId AND isOutgoing = 1 AND timestamp <= :upToTimestamp AND deliveryStatus != 'SEEN'")
+    suspend fun markOutgoingSeenUpTo(peerId: String, upToTimestamp: Long)
+
+    @Query("UPDATE messages SET textContent = :newText, isEdited = 1 WHERE id = :messageId AND isDeleted = 0")
+    suspend fun updateMessageContent(messageId: String, newText: String)
+
+    @Query("UPDATE messages SET textContent = 'Message deleted', isDeleted = 1, isPinned = 0, reactionsJson = '', fileLocalPath = null WHERE id = :messageId")
+    suspend fun markMessageDeleted(messageId: String)
+
+    @Query("UPDATE messages SET reactionsJson = :reactionsJson WHERE id = :messageId")
+    suspend fun updateMessageReactions(messageId: String, reactionsJson: String)
+
+    @Query("UPDATE messages SET isPinned = 0 WHERE peerId = :peerId")
+    suspend fun unpinAllForPeer(peerId: String)
+
+    @Query("UPDATE messages SET isPinned = :pinned WHERE id = :messageId")
+    suspend fun setMessagePinned(messageId: String, pinned: Boolean)
+
+    @Query("DELETE FROM messages WHERE expiresAt > 0 AND expiresAt <= :nowMs")
+    suspend fun deleteExpiredMessages(nowMs: Long)
 
     @Query("UPDATE messages SET fileProgress = :progress, transferStatus = :status WHERE fileId = :fileId")
     suspend fun updateFileProgress(fileId: String, progress: Float, status: String)
@@ -72,16 +99,4 @@ interface MessageDao {
 
     @Query("DELETE FROM messages")
     suspend fun deleteAllMessages()
-}
-
-@Dao
-interface CallLogDao {
-    @Query("SELECT * FROM call_logs ORDER BY timestamp DESC")
-    fun observeCallLogs(): Flow<List<CallLogEntity>>
-
-    @Insert(onConflict = OnConflictStrategy.REPLACE)
-    suspend fun insertCallLog(log: CallLogEntity)
-
-    @Query("DELETE FROM call_logs")
-    suspend fun deleteAllCallLogs()
 }

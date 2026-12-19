@@ -13,8 +13,6 @@ import android.util.Base64
 import android.util.Log
 import com.cryndal.chat.crypto.CryndalCrypto
 import com.cryndal.chat.crypto.SessionKeyBundle
-import com.cryndal.chat.data.local.CallLogDao
-import com.cryndal.chat.data.local.CallLogEntity
 import com.cryndal.chat.data.local.DeliveryStatus
 import com.cryndal.chat.data.local.LocalNodeIdentity
 import com.cryndal.chat.data.local.MessageDao
@@ -22,6 +20,7 @@ import com.cryndal.chat.data.local.MessageEntity
 import com.cryndal.chat.data.local.MessageType
 import com.cryndal.chat.data.local.PeerDao
 import com.cryndal.chat.data.local.PeerEntity
+import com.cryndal.chat.data.local.ReactionsHelper
 import com.cryndal.chat.data.local.TransferStatus
 import com.cryndal.chat.data.local.TransportMode
 import com.cryndal.chat.service.CryndalMeshService
@@ -71,10 +70,9 @@ class P2pNodeManager(
     private val context: Context,
     private val scope: CoroutineScope,
     private val peerDao: PeerDao,
-    private val messageDao: MessageDao,
-    private val callLogDao: CallLogDao,
-    val voiceEngine: VoiceCallEngine
+    private val messageDao: MessageDao
 ) {
+    val voiceNotes = VoiceNoteManager(context)
     companion object {
         private const val TAG = "CryndalP2P"
         private const val SERVICE_TYPE = "_cryndal._tcp."
@@ -126,8 +124,6 @@ class P2pNodeManager(
         context.getSystemService(Context.CONNECTIVITY_SERVICE) as ConnectivityManager
     private val wifiManager =
         context.applicationContext.getSystemService(Context.WIFI_SERVICE) as WifiManager
-    private val ringtonePlayer = CryndalRingtonePlayer(context, scope)
-
     private val sessions = ConcurrentHashMap<String, PeerSession>()
     private val udpSessionsByAddr = ConcurrentHashMap<String, String>()
     private val pendingUdpHandshakes = ConcurrentHashMap<String, PendingUdpHandshake>()
@@ -136,30 +132,37 @@ class P2pNodeManager(
     private val seenMeshPacketIds = ConcurrentHashMap.newKeySet<String>()
     private val processedIncomingMsgIds = ConcurrentHashMap.newKeySet<String>()
     private val pendingDirectAcks = ConcurrentHashMap<String, CompletableDeferred<Unit>>()
-    private val pendingRelayCallPeers = ConcurrentHashMap<String, RendezvousSignal>()
-    private val pendingCallSalts = ConcurrentHashMap<String, String>()
     private val lastRelayRetryAt = ConcurrentHashMap<String, Long>()
-    private val seenCallIds = ConcurrentHashMap.newKeySet<String>()
-    private val secureRandom = SecureRandom()
+    private val typingClearJobs = ConcurrentHashMap<String, Job>()
     private var networkCallback: ConnectivityManager.NetworkCallback? = null
     private var networkRefreshJob: Job? = null
-    private var callTimeoutJob: Job? = null
     private val flushInProgress = AtomicBoolean(false)
     @Volatile
     private var lastNetworkSignature: String = ""
     @Volatile
     private var lastBeaconBroadcastAt: Long = 0L
+    @Volatile
+    private var lastTypingSentAt: Long = 0L
 
     val udpTransport = UdpTunnelTransport(
         scope = scope,
         onReliableFrameReceived = { addr, frame -> handleUdpFrame(addr, frame) },
-        onVoiceBytesReceived = { bytes -> voiceEngine.onEncryptedVoicePacketReceived(bytes) }
+        onVoiceBytesReceived = {}
     )
 
     val rendezvous = DecentralizedRendezvous(
         scope = scope,
         onSignalReceived = { sig -> handleRendezvousSignal(sig) }
     )
+
+    private val ntfyPush = NtfyPushClient(scope) {
+        scope.launch(Dispatchers.IO) {
+            if (currentIdentity?.wanRendezvousEnabled == true) {
+                rendezvous.ensureConnectedNow(waitMs = 3000L)
+                rendezvous.pollStoredEventsNow(force = true)
+            }
+        }
+    }
 
     val bluetoothMesh = BluetoothMeshEngine(
         context = context,
@@ -218,11 +221,11 @@ class P2pNodeManager(
     private val _connectedPeerIds = MutableStateFlow<Set<String>>(emptySet())
     val connectedPeerIds: StateFlow<Set<String>> = _connectedPeerIds.asStateFlow()
 
-    private val _callState = MutableStateFlow<CallState>(CallState.Idle)
-    val callState: StateFlow<CallState> = _callState.asStateFlow()
+    private val _typingPeerIds = MutableStateFlow<Set<String>>(emptySet())
+    val typingPeerIds: StateFlow<Set<String>> = _typingPeerIds.asStateFlow()
 
-    private val _callFeedback = MutableSharedFlow<String>(extraBufferCapacity = 8)
-    val callFeedback: SharedFlow<String> = _callFeedback.asSharedFlow()
+    private val _feedback = MutableSharedFlow<String>(extraBufferCapacity = 8)
+    val feedback: SharedFlow<String> = _feedback.asSharedFlow()
 
     val vaultDir: File by lazy {
         File(context.filesDir, "cryndal_vault").apply { mkdirs() }
@@ -393,8 +396,15 @@ class P2pNodeManager(
             currentIdentity?.displayName != identity.displayName ||
             currentIdentity?.phoneNumber != identity.phoneNumber ||
             currentIdentity?.bio != identity.bio ||
-            currentIdentity?.avatarB64 != identity.avatarB64
+            currentIdentity?.avatarB64 != identity.avatarB64 ||
+            currentIdentity?.ntfyTopic != identity.ntfyTopic ||
+            currentIdentity?.ntfyEnabled != identity.ntfyEnabled ||
+            currentIdentity?.customRelays != identity.customRelays
         currentIdentity = identity
+
+        scope.launch(Dispatchers.IO) {
+            runCatching { messageDao.deleteExpiredMessages(System.currentTimeMillis()) }
+        }
 
         if (identity.backgroundServiceEnabled) {
             CryndalMeshService.start(context)
@@ -432,7 +442,9 @@ class P2pNodeManager(
                 bio = identity.bio,
                 avatarB64 = identity.avatarB64,
                 identityPrivB64 = identity.privateKeyB64,
-                identityPubB64 = identity.publicKeyB64
+                identityPubB64 = identity.publicKeyB64,
+                ntfyTopic = if (identity.ntfyEnabled) identity.ntfyTopic else "",
+                customRelaysRaw = identity.customRelays
             )
             if (identityChanged) {
                 publishPhoneCardIfConfigured()
@@ -440,6 +452,41 @@ class P2pNodeManager(
         } else {
             rendezvous.stop()
         }
+
+        if (identity.ntfyEnabled && identity.wanRendezvousEnabled && identity.ntfyTopic.isNotBlank()) {
+            ntfyPush.startSubscription(identity.ntfyServerUrl, identity.ntfyTopic)
+            _nodeStatus.update { it.copy(ntfyActive = true) }
+        } else {
+            ntfyPush.stop()
+            _nodeStatus.update { it.copy(ntfyActive = false) }
+        }
+    }
+
+    fun getActiveRelays(): List<String> = rendezvous.getActiveRelays()
+
+    fun getStorageCacheSizeBytes(): Long {
+        val vaultBytes = vaultDir.listFiles()?.sumOf { it.length() } ?: 0L
+        val voiceDir = File(context.filesDir, "cryndal_voice_notes")
+        val voiceBytes = voiceDir.listFiles()?.sumOf { it.length() } ?: 0L
+        return vaultBytes + voiceBytes
+    }
+
+    fun clearMediaCache(): Long {
+        var cleared = 0L
+        vaultDir.listFiles()?.forEach { file ->
+            if (file.isFile) {
+                cleared += file.length()
+                file.delete()
+            }
+        }
+        val voiceDir = File(context.filesDir, "cryndal_voice_notes")
+        voiceDir.listFiles()?.forEach { file ->
+            if (file.isFile) {
+                cleared += file.length()
+                file.delete()
+            }
+        }
+        return cleared
     }
 
     fun startOfflineMeshAfterPermissionGrant() {
@@ -584,9 +631,11 @@ class P2pNodeManager(
 
     fun onChatOpened(peerId: String) {
         scope.launch(Dispatchers.IO) {
+            runCatching { messageDao.deleteExpiredMessages(System.currentTimeMillis()) }
             if (currentIdentity?.wanRendezvousEnabled == true) {
                 rendezvous.pollStoredEventsNow()
             }
+            sendSeenReceipt(peerId, System.currentTimeMillis())
             flushQueuedMessages(peerId, forceRetryUnacked = true)
         }
     }
@@ -1406,7 +1455,12 @@ class P2pNodeManager(
                 )
                 if (lastUdpHelloReplies.size > 100) {
                     val cutoff = System.currentTimeMillis() - 30_000L
-                    lastUdpHelloReplies.entries.removeIf { it.value.createdAtMs < cutoff }
+                    val it = lastUdpHelloReplies.entries.iterator()
+                    while (it.hasNext()) {
+                        if (it.next().value.createdAtMs < cutoff) {
+                            it.remove()
+                        }
+                    }
                 }
                 udpTransport.sendReliableFrame(remoteAddr, PacketType.HELLO, replyHello)
             }
@@ -1490,6 +1544,8 @@ class P2pNodeManager(
         val resolvedAvatar = sig.senderAvatarB64.ifEmpty { existing?.avatarB64.orEmpty() }
         val resolvedPhone = sig.senderPhone.ifEmpty { existing?.phoneNumber.orEmpty() }
 
+        val resolvedNtfy = sig.senderNtfyTopic.ifEmpty { existing?.ntfyTopic.orEmpty() }
+
         when (sig.kind) {
             "BEACON" -> {
                 peerDao.upsertPeer(
@@ -1506,9 +1562,11 @@ class P2pNodeManager(
                         publicIp = sig.publicIp.ifEmpty { existing?.publicIp.orEmpty() },
                         publicUdpPort = sig.publicUdpPort.takeIf { it > 0 } ?: (existing?.publicUdpPort ?: 0),
                         relayPubHex = sig.senderRelayPubHex,
+                        ntfyTopic = resolvedNtfy,
                         transportMode = activeSession?.transportMode ?: TransportMode.RELAY_E2EE,
                         isVerified = existing?.isVerified ?: false,
                         unreadCount = existing?.unreadCount ?: 0,
+                        disappearAfterMs = existing?.disappearAfterMs ?: 0L,
                         lastMessagePreview = existing?.lastMessagePreview ?: resolvedBio.ifEmpty { "Online via Internet" },
                         lastMessageTime = existing?.lastMessageTime ?: sig.timestamp,
                         lastSeenAt = System.currentTimeMillis()
@@ -1531,9 +1589,11 @@ class P2pNodeManager(
                         publicIp = sig.publicIp,
                         publicUdpPort = sig.publicUdpPort,
                         relayPubHex = sig.senderRelayPubHex,
+                        ntfyTopic = resolvedNtfy,
                         transportMode = activeSession?.transportMode ?: TransportMode.RELAY_E2EE,
                         isVerified = existing?.isVerified ?: false,
                         unreadCount = existing?.unreadCount ?: 0,
+                        disappearAfterMs = existing?.disappearAfterMs ?: 0L,
                         lastMessagePreview = existing?.lastMessagePreview ?: "Connecting directly...",
                         lastMessageTime = existing?.lastMessageTime ?: sig.timestamp,
                         lastSeenAt = System.currentTimeMillis()
@@ -1547,7 +1607,6 @@ class P2pNodeManager(
             "E2EE_TEXT" -> {
                 if (sig.messageId.isEmpty() || sig.text.isEmpty()) return
                 val isDuplicate = isDuplicateIncomingMessage(sig.messageId)
-                // Always send delivery receipt so sender gets double-check (Delivered) even across cities
                 if (sig.senderRelayPubHex.length == 64 && sig.senderIdentityPubB64.isNotEmpty()) {
                     rendezvous.sendDeliveryAck(
                         peerRelayPubHex = sig.senderRelayPubHex,
@@ -1557,6 +1616,7 @@ class P2pNodeManager(
                 }
                 if (isDuplicate) return
 
+                clearPeerTyping(sig.senderNodeId)
                 messageDao.upsertMessage(
                     MessageEntity(
                         id = sig.messageId,
@@ -1567,6 +1627,10 @@ class P2pNodeManager(
                         textContent = sig.text,
                         deliveryStatus = DeliveryStatus.DELIVERED,
                         isEncryptedVerified = true,
+                        replyToId = sig.replyToId.ifBlank { null },
+                        replyToPreview = sig.replyToPreview.ifBlank { null },
+                        replyToSender = sig.replyToSender.ifBlank { null },
+                        expiresAt = sig.expiresAt,
                         timestamp = sig.timestamp
                     )
                 )
@@ -1584,9 +1648,11 @@ class P2pNodeManager(
                         publicIp = sig.publicIp.ifEmpty { existing?.publicIp.orEmpty() },
                         publicUdpPort = sig.publicUdpPort.takeIf { it > 0 } ?: (existing?.publicUdpPort ?: 0),
                         relayPubHex = sig.senderRelayPubHex,
+                        ntfyTopic = resolvedNtfy,
                         transportMode = activeSession?.transportMode ?: TransportMode.RELAY_E2EE,
                         isVerified = existing?.isVerified ?: false,
                         unreadCount = (existing?.unreadCount ?: 0) + 1,
+                        disappearAfterMs = existing?.disappearAfterMs ?: 0L,
                         lastMessagePreview = sig.text,
                         lastMessageTime = sig.timestamp,
                         lastSeenAt = System.currentTimeMillis()
@@ -1599,40 +1665,45 @@ class P2pNodeManager(
                     preview = sig.text,
                     notificationsEnabled = identity.notificationsEnabled
                 )
-            }
-            "E2EE_ACK" -> {
-                if (sig.messageId.isNotEmpty()) {
-                    pendingDirectAcks.remove(sig.messageId)?.complete(Unit)
-                    messageDao.updateDeliveryStatus(sig.messageId, DeliveryStatus.DELIVERED)
+                if (CryndalNotificationHelper.activeChatPeerId == sig.senderNodeId) {
+                    sendSeenReceipt(sig.senderNodeId, System.currentTimeMillis())
                 }
             }
-            "CALL_INVITE" -> {
-                val ageMs = kotlin.math.abs(System.currentTimeMillis() - sig.timestamp)
-                if (sig.callId.isEmpty() || ageMs > 90_000L) return
-                if (sig.callSalt.isNotEmpty()) {
-                    pendingCallSalts[sig.callId] = sig.callSalt
+            "E2EE_VOICE" -> {
+                if (sig.messageId.isEmpty() || sig.voiceB64.isEmpty()) return
+                val isDuplicate = isDuplicateIncomingMessage(sig.messageId)
+                if (sig.senderRelayPubHex.length == 64 && sig.senderIdentityPubB64.isNotEmpty()) {
+                    rendezvous.sendDeliveryAck(
+                        peerRelayPubHex = sig.senderRelayPubHex,
+                        peerIdentityPubB64 = sig.senderIdentityPubB64,
+                        messageId = sig.messageId
+                    )
                 }
-                if (!seenCallIds.add(sig.callId)) {
-                    // Already ringing/handled for this callId: only refresh punch endpoint if still ringing
-                    val cur = _callState.value
-                    if (cur is CallState.IncomingRinging && cur.callId == sig.callId) {
-                        val prev = pendingRelayCallPeers[sig.senderNodeId]
-                        if (prev == null ||
-                            (sig.publicIp.isNotEmpty() && sig.publicIp != prev.publicIp) ||
-                            (sig.publicUdpPort > 0 && sig.publicUdpPort != prev.publicUdpPort)
-                        ) {
-                            pendingRelayCallPeers[sig.senderNodeId] = sig
-                            if (sig.publicIp.isNotEmpty() && sig.publicUdpPort > 0) {
-                                udpTransport.sendPunchBurstAsync(sig.publicIp, sig.publicUdpPort)
-                            }
-                            scope.launch(Dispatchers.IO) { ensureDirectSessionForCall(sig, identity) }
-                        }
-                    }
-                    return
-                }
-                if (seenCallIds.size > 500) seenCallIds.clear()
+                if (isDuplicate) return
 
-                pendingRelayCallPeers[sig.senderNodeId] = sig
+                val audioBytes = runCatching { Base64.decode(sig.voiceB64, Base64.NO_WRAP) }.getOrNull() ?: return
+                val localFile = voiceNotes.saveIncomingVoiceNote(sig.messageId, audioBytes)
+                clearPeerTyping(sig.senderNodeId)
+
+                messageDao.upsertMessage(
+                    MessageEntity(
+                        id = sig.messageId,
+                        peerId = sig.senderNodeId,
+                        senderId = sig.senderNodeId,
+                        isOutgoing = false,
+                        type = MessageType.VOICE_NOTE,
+                        textContent = "Voice note",
+                        fileLocalPath = localFile.absolutePath,
+                        fileMimeType = "audio/mp4",
+                        fileSize = audioBytes.size.toLong(),
+                        transferStatus = TransferStatus.COMPLETED,
+                        deliveryStatus = DeliveryStatus.DELIVERED,
+                        isEncryptedVerified = true,
+                        expiresAt = sig.expiresAt,
+                        voiceDurationMs = sig.voiceDurationMs,
+                        timestamp = sig.timestamp
+                    )
+                )
                 peerDao.upsertPeer(
                     PeerEntity(
                         peerId = sig.senderNodeId,
@@ -1647,199 +1718,96 @@ class P2pNodeManager(
                         publicIp = sig.publicIp.ifEmpty { existing?.publicIp.orEmpty() },
                         publicUdpPort = sig.publicUdpPort.takeIf { it > 0 } ?: (existing?.publicUdpPort ?: 0),
                         relayPubHex = sig.senderRelayPubHex,
+                        ntfyTopic = resolvedNtfy,
                         transportMode = activeSession?.transportMode ?: TransportMode.RELAY_E2EE,
                         isVerified = existing?.isVerified ?: false,
-                        unreadCount = existing?.unreadCount ?: 0,
-                        lastMessagePreview = existing?.lastMessagePreview ?: "Incoming voice call",
-                        lastMessageTime = existing?.lastMessageTime ?: sig.timestamp,
+                        unreadCount = (existing?.unreadCount ?: 0) + 1,
+                        disappearAfterMs = existing?.disappearAfterMs ?: 0L,
+                        lastMessagePreview = "Voice note",
+                        lastMessageTime = sig.timestamp,
                         lastSeenAt = System.currentTimeMillis()
                     )
                 )
+                CryndalNotificationHelper.showIncomingMessageNotification(
+                    context = context,
+                    peerId = sig.senderNodeId,
+                    senderName = resolvedName,
+                    preview = "Sent a voice note",
+                    notificationsEnabled = identity.notificationsEnabled
+                )
+                if (CryndalNotificationHelper.activeChatPeerId == sig.senderNodeId) {
+                    sendSeenReceipt(sig.senderNodeId, System.currentTimeMillis())
+                }
+            }
+            "E2EE_ACK" -> {
+                if (sig.messageId.isNotEmpty()) {
+                    pendingDirectAcks.remove(sig.messageId)?.complete(Unit)
+                    val existingMsg = messageDao.getMessageById(sig.messageId)
+                    if (existingMsg != null && existingMsg.deliveryStatus != DeliveryStatus.SEEN) {
+                        messageDao.updateDeliveryStatus(sig.messageId, DeliveryStatus.DELIVERED)
+                    }
+                }
+            }
+            "CHAT_ACTION" -> {
+                applyIncomingChatAction(
+                    peerId = sig.senderNodeId,
+                    actionType = sig.actionType,
+                    messageId = sig.messageId,
+                    text = sig.text,
+                    emoji = sig.emoji,
+                    timestamp = sig.timestamp
+                )
+            }
+        }
+    }
 
-                if (_callState.value is CallState.Idle) {
-                    _callState.value = CallState.IncomingRinging(
-                        peerId = sig.senderNodeId,
-                        peerName = resolvedName,
-                        callId = sig.callId
-                    )
-                    ringtonePlayer.startIncomingRing()
-                    CryndalNotificationHelper.showIncomingCallNotification(
-                        context = context,
-                        peerId = sig.senderNodeId,
-                        callerName = resolvedName,
-                        notificationsEnabled = identity.notificationsEnabled
-                    )
-                    // Start UDP punch & direct P2P warm-up immediately while phone rings
-                    if (sig.publicIp.isNotEmpty() && sig.publicUdpPort > 0) {
-                        udpTransport.sendPunchBurstAsync(sig.publicIp, sig.publicUdpPort)
-                    }
-                    scope.launch(Dispatchers.IO) {
-                        ensureDirectSessionForCall(sig, identity)
-                    }
-                    scheduleCallRingTimeout(sig.callId, sig.senderNodeId, resolvedName, direction = "INCOMING")
-                } else {
-                    val st = _nodeStatus.value
-                    rendezvous.sendCallSignal(
-                        signalType = "CALL_DECLINE",
-                        peerRelayPubHex = sig.senderRelayPubHex,
-                        peerIdentityPubB64 = sig.senderIdentityPubB64,
-                        callId = sig.callId,
-                        publicIp = st.publicIp,
-                        publicUdpPort = st.publicUdpPort,
-                        localIp = st.localAddresses.firstOrNull().orEmpty(),
-                        localTcpPort = st.tcpPort
-                    )
+    private suspend fun applyIncomingChatAction(
+        peerId: String,
+        actionType: String,
+        messageId: String,
+        text: String,
+        emoji: String,
+        timestamp: Long
+    ) {
+        when (actionType) {
+            "EDIT" -> {
+                if (messageId.isNotEmpty() && text.isNotBlank()) {
+                    messageDao.updateMessageContent(messageId, text)
                 }
             }
-            "CALL_ACCEPT" -> {
-                pendingRelayCallPeers[sig.senderNodeId] = sig
-                if (sig.callSalt.isNotEmpty() && sig.callId.isNotEmpty()) {
-                    pendingCallSalts.putIfAbsent(sig.callId, sig.callSalt)
-                }
-                val current = _callState.value
-                if (current is CallState.OutgoingRinging && current.callId == sig.callId) {
-                    callTimeoutJob?.cancel()
-                    ringtonePlayer.stop()
-                    CryndalNotificationHelper.cancelCallNotification(context)
-                    scope.launch(Dispatchers.IO) {
-                        val session = ensureDirectSessionForCall(sig, identity)
-                        if (session != null) {
-                            beginActiveAudioCall(session, sig.callId, System.currentTimeMillis())
-                        } else {
-                            // Try one more quick UDP punch burst in case caller/callee NATs aligned slightly later
-                            if (sig.publicIp.isNotEmpty() && sig.publicUdpPort > 0) {
-                                udpTransport.sendPunchBurstAsync(sig.publicIp, sig.publicUdpPort)
-                            }
-                            delay(650)
-                            val retrySession = ensureDirectSessionForCall(sig, identity)
-                            if (retrySession != null) {
-                                beginActiveAudioCall(retrySession, sig.callId, System.currentTimeMillis())
-                            } else {
-                                pendingCallSalts.remove(sig.callId)
-                                _callState.value = CallState.Idle
-                                _callFeedback.tryEmit("Call accepted, but your network NAT blocked direct voice. Try Wi-Fi or hotspot.")
-                                logCallEvent(sig.senderNodeId, resolvedName, "OUTGOING", "MISSED", 0L)
-                            }
-                        }
+            "DELETE" -> {
+                if (messageId.isNotEmpty()) {
+                    messageDao.getMessageById(messageId)?.fileLocalPath?.let { path ->
+                        runCatching { File(path).delete() }
                     }
+                    messageDao.markMessageDeleted(messageId)
                 }
             }
-            "CALL_DECLINE" -> {
-                val current = _callState.value
-                if (current is CallState.OutgoingRinging && (sig.callId.isEmpty() || current.callId == sig.callId)) {
-                    callTimeoutJob?.cancel()
-                    ringtonePlayer.stop()
-                    CryndalNotificationHelper.cancelCallNotification(context)
-                    pendingCallSalts.remove(current.callId)
-                    _callState.value = CallState.Idle
-                    logCallEvent(sig.senderNodeId, resolvedName, "OUTGOING", "DECLINED", 0L)
+            "REACT" -> {
+                if (messageId.isNotEmpty()) {
+                    val existingMsg = messageDao.getMessageById(messageId) ?: return
+                    val updated = ReactionsHelper.set(existingMsg.reactionsJson, "peer", emoji)
+                    messageDao.updateMessageReactions(messageId, updated)
                 }
             }
-            "CALL_END" -> {
-                callTimeoutJob?.cancel()
-                ringtonePlayer.stop()
-                CryndalNotificationHelper.cancelCallNotification(context)
-                if (sig.callId.isNotEmpty()) pendingCallSalts.remove(sig.callId)
-                val current = _callState.value
-                if (current is CallState.Active && current.peerId == sig.senderNodeId) {
-                    val dur = ((System.currentTimeMillis() - current.startedAtMillis) / 1000L).coerceAtLeast(1L)
-                    pendingCallSalts.remove(current.callId)
-                    voiceEngine.stopCallAudio()
-                    _callState.value = CallState.Idle
-                    logCallEvent(sig.senderNodeId, resolvedName, "INCOMING", "COMPLETED", dur)
-                } else if (current is CallState.IncomingRinging && current.peerId == sig.senderNodeId) {
-                    pendingCallSalts.remove(current.callId)
-                    _callState.value = CallState.Idle
-                    logCallEvent(sig.senderNodeId, resolvedName, "INCOMING", "MISSED", 0L)
+            "SEEN" -> {
+                val upTo = if (timestamp > 0L) timestamp else System.currentTimeMillis()
+                messageDao.markOutgoingSeenUpTo(peerId, upTo)
+            }
+            "TYPING" -> {
+                _typingPeerIds.update { it + peerId }
+                typingClearJobs[peerId]?.cancel()
+                typingClearJobs[peerId] = scope.launch {
+                    delay(4_500L)
+                    clearPeerTyping(peerId)
                 }
             }
         }
     }
 
-    private suspend fun ensureDirectSessionForCall(sig: RendezvousSignal, identity: LocalNodeIdentity): PeerSession? {
-        sessions[sig.senderNodeId]?.let { return it }
-        // Run LAN TCP, WAN TCP, and UDP hole punch concurrently for fastest call connection
-        coroutineScope {
-            val lanJob = if (sig.localIp.isNotEmpty() && sig.localTcpPort > 0) {
-                async {
-                    runCatching {
-                        val socket = Socket()
-                        socket.connect(InetSocketAddress(sig.localIp, sig.localTcpPort), 1800)
-                        performStreamHandshake(
-                            remoteHost = sig.localIp,
-                            remotePort = sig.localTcpPort,
-                            input = DataInputStream(socket.getInputStream()),
-                            out = DataOutputStream(socket.getOutputStream()),
-                            closeFn = { runCatching { socket.close() } },
-                            identity = identity,
-                            isLoopbackClient = false,
-                            isLoopbackServerEcho = false,
-                            transportMode = TransportMode.LAN_TCP,
-                            knownRelayPub = sig.senderRelayPubHex,
-                            knownPhone = sig.senderPhone
-                        )
-                    }.isSuccess
-                }
-            } else null
-
-            val wanTcpJob = if (sig.publicIp.isNotEmpty() && sig.localTcpPort > 0 && sig.publicIp != sig.localIp) {
-                async {
-                    runCatching {
-                        val socket = Socket()
-                        socket.connect(InetSocketAddress(sig.publicIp, sig.localTcpPort), 1800)
-                        performStreamHandshake(
-                            remoteHost = sig.publicIp,
-                            remotePort = sig.localTcpPort,
-                            input = DataInputStream(socket.getInputStream()),
-                            out = DataOutputStream(socket.getOutputStream()),
-                            closeFn = { runCatching { socket.close() } },
-                            identity = identity,
-                            isLoopbackClient = false,
-                            isLoopbackServerEcho = false,
-                            transportMode = TransportMode.WAN_TCP,
-                            knownRelayPub = sig.senderRelayPubHex,
-                            knownPhone = sig.senderPhone
-                        )
-                    }.isSuccess
-                }
-            } else null
-
-            val udpJob = if (sig.publicIp.isNotEmpty() && sig.publicUdpPort > 0) {
-                async {
-                    val punched = udpTransport.punchHole(sig.publicIp, sig.publicUdpPort, timeoutMs = 4200L)
-                    if (punched != null) {
-                        performUdpHandshake(
-                            remoteAddr = punched,
-                            identity = identity,
-                            knownRelayPub = sig.senderRelayPubHex,
-                            knownPhone = sig.senderPhone
-                        ).isSuccess
-                    } else false
-                }
-            } else null
-
-            lanJob?.await()
-            wanTcpJob?.await()
-            udpJob?.await()
-        }
-        return sessions[sig.senderNodeId]
-    }
-
-    private fun scheduleCallRingTimeout(callId: String, peerId: String, peerName: String, direction: String) {
-        callTimeoutJob?.cancel()
-        callTimeoutJob = scope.launch(Dispatchers.IO) {
-            delay(40_000L)
-            val cur = _callState.value
-            val matches = (cur is CallState.IncomingRinging && cur.callId == callId) ||
-                (cur is CallState.OutgoingRinging && cur.callId == callId)
-            if (matches) {
-                ringtonePlayer.stop()
-                CryndalNotificationHelper.cancelCallNotification(context)
-                pendingCallSalts.remove(callId)
-                _callState.value = CallState.Idle
-                logCallEvent(peerId, peerName, direction, "MISSED", 0L)
-            }
-        }
+    private fun clearPeerTyping(peerId: String) {
+        typingClearJobs.remove(peerId)?.cancel()
+        _typingPeerIds.update { it - peerId }
     }
 
     private suspend fun persistPeerSessionRecord(
@@ -1877,11 +1845,13 @@ class P2pNodeManager(
                 publicIp = publicIp.ifEmpty { existingPeer?.publicIp.orEmpty() },
                 publicUdpPort = publicUdpPort.takeIf { it > 0 } ?: (existingPeer?.publicUdpPort ?: 0),
                 relayPubHex = relayPubHex.ifEmpty { existingPeer?.relayPubHex.orEmpty() },
+                ntfyTopic = existingPeer?.ntfyTopic.orEmpty(),
                 bluetoothAddress = bluetoothAddress.ifEmpty { existingPeer?.bluetoothAddress.orEmpty() },
                 transportMode = transportMode,
                 isVerified = if (keyChanged) false else (existingPeer?.isVerified ?: false),
                 isLoopback = isLoopback,
                 unreadCount = existingPeer?.unreadCount ?: 0,
+                disappearAfterMs = existingPeer?.disappearAfterMs ?: 0L,
                 lastMessagePreview = existingPeer?.lastMessagePreview ?: finalBio.ifEmpty { "Ready to chat (Private & Encrypted)" },
                 lastMessageTime = existingPeer?.lastMessageTime ?: System.currentTimeMillis(),
                 lastSeenAt = System.currentTimeMillis()
@@ -1898,19 +1868,9 @@ class P2pNodeManager(
         } catch (err: Exception) {
             Log.d(TAG, "Stream session closed for ${session.peerId}: ${err.message}")
         } finally {
-            val removedCurrent = sessions.remove(session.peerId, session)
+            sessions.remove(session.peerId, session)
             session.closeStream?.invoke()
             updateConnectedState()
-            if (removedCurrent && !sessions.containsKey(session.peerId) && (
-                (_callState.value as? CallState.Active)?.peerId == session.peerId ||
-                    (_callState.value as? CallState.OutgoingRinging)?.peerId == session.peerId ||
-                    (_callState.value as? CallState.IncomingRinging)?.peerId == session.peerId
-                )
-            ) {
-                ringtonePlayer.stop()
-                voiceEngine.stopCallAudio()
-                _callState.value = CallState.Idle
-            }
         }
     }
 
@@ -1936,7 +1896,10 @@ class P2pNodeManager(
                 val msgId = obj.optString("id")
                 if (msgId.isNotEmpty()) {
                     pendingDirectAcks.remove(msgId)?.complete(Unit)
-                    messageDao.updateDeliveryStatus(msgId, DeliveryStatus.DELIVERED)
+                    val existingMsg = messageDao.getMessageById(msgId)
+                    if (existingMsg != null && existingMsg.deliveryStatus != DeliveryStatus.SEEN) {
+                        messageDao.updateDeliveryStatus(msgId, DeliveryStatus.DELIVERED)
+                    }
                 }
             }
             PacketType.PROFILE_SYNC -> {
@@ -1962,10 +1925,14 @@ class P2pNodeManager(
                 val plain = CryndalCrypto.decryptGcm(session.keys.rxKey, frame.payload, "chat".toByteArray())
                 val obj = JSONObject(String(plain, Charsets.UTF_8))
                 val msgId = obj.getString("id")
-                val text = obj.getString("text")
+                val msgKind = obj.optString("type", MessageType.TEXT)
+                val text = obj.optString("text", "")
                 val ts = obj.optLong("timestamp", System.currentTimeMillis())
+                val replyToId = obj.optString("replyToId", "").ifBlank { null }
+                val replyToPreview = obj.optString("replyToPreview", "").ifBlank { null }
+                val replyToSender = obj.optString("replyToSender", "").ifBlank { null }
+                val expiresAt = obj.optLong("expiresAt", 0L)
 
-                // Always send ACK back on direct socket even if duplicate (so sender updates to Delivered)
                 runCatching {
                     val ackPayload = CryndalCrypto.encryptGcm(
                         session.keys.txKey,
@@ -1976,25 +1943,59 @@ class P2pNodeManager(
                 }
 
                 if (isDuplicateIncomingMessage(msgId)) return
+                clearPeerTyping(session.peerId)
 
-                messageDao.upsertMessage(
-                    MessageEntity(
-                        id = msgId,
-                        peerId = session.peerId,
-                        senderId = session.peerId,
-                        isOutgoing = false,
-                        type = MessageType.TEXT,
-                        textContent = text,
-                        deliveryStatus = DeliveryStatus.DELIVERED,
-                        isEncryptedVerified = true,
-                        timestamp = ts
+                if (msgKind == MessageType.VOICE_NOTE) {
+                    val voiceB64 = obj.optString("voiceB64", "")
+                    val durationMs = obj.optLong("voiceDurationMs", 0L)
+                    if (voiceB64.isEmpty()) return
+                    val bytes = runCatching { Base64.decode(voiceB64, Base64.NO_WRAP) }.getOrNull() ?: return
+                    val localFile = voiceNotes.saveIncomingVoiceNote(msgId, bytes)
+                    messageDao.upsertMessage(
+                        MessageEntity(
+                            id = msgId,
+                            peerId = session.peerId,
+                            senderId = session.peerId,
+                            isOutgoing = false,
+                            type = MessageType.VOICE_NOTE,
+                            textContent = "Voice note",
+                            fileLocalPath = localFile.absolutePath,
+                            fileMimeType = "audio/mp4",
+                            fileSize = bytes.size.toLong(),
+                            transferStatus = TransferStatus.COMPLETED,
+                            deliveryStatus = DeliveryStatus.DELIVERED,
+                            isEncryptedVerified = true,
+                            expiresAt = expiresAt,
+                            voiceDurationMs = durationMs,
+                            timestamp = ts
+                        )
                     )
-                )
+                } else {
+                    messageDao.upsertMessage(
+                        MessageEntity(
+                            id = msgId,
+                            peerId = session.peerId,
+                            senderId = session.peerId,
+                            isOutgoing = false,
+                            type = MessageType.TEXT,
+                            textContent = text,
+                            deliveryStatus = DeliveryStatus.DELIVERED,
+                            isEncryptedVerified = true,
+                            replyToId = replyToId,
+                            replyToPreview = replyToPreview,
+                            replyToSender = replyToSender,
+                            expiresAt = expiresAt,
+                            timestamp = ts
+                        )
+                    )
+                }
+
+                val previewText = if (msgKind == MessageType.VOICE_NOTE) "Voice note" else text
                 val peerName = peerDao.getPeer(session.peerId)?.let { peer ->
                     peerDao.upsertPeer(
                         peer.copy(
                             unreadCount = peer.unreadCount + 1,
-                            lastMessagePreview = text,
+                            lastMessagePreview = previewText,
                             lastMessageTime = ts,
                             lastSeenAt = System.currentTimeMillis()
                         )
@@ -2006,8 +2007,23 @@ class P2pNodeManager(
                     context = context,
                     peerId = session.peerId,
                     senderName = peerName,
-                    preview = text,
+                    preview = previewText,
                     notificationsEnabled = notificationsEnabled
+                )
+                if (CryndalNotificationHelper.activeChatPeerId == session.peerId) {
+                    sendSeenReceipt(session.peerId, System.currentTimeMillis())
+                }
+            }
+            PacketType.CHAT_ACTION -> {
+                val plain = CryndalCrypto.decryptGcm(session.keys.rxKey, frame.payload, "action".toByteArray())
+                val obj = JSONObject(String(plain, Charsets.UTF_8))
+                applyIncomingChatAction(
+                    peerId = session.peerId,
+                    actionType = obj.optString("actionType", ""),
+                    messageId = obj.optString("messageId", ""),
+                    text = obj.optString("text", ""),
+                    emoji = obj.optString("emoji", ""),
+                    timestamp = obj.optLong("timestamp", System.currentTimeMillis())
                 )
             }
             PacketType.FILE_META -> {
@@ -2105,75 +2121,7 @@ class P2pNodeManager(
                     notificationsEnabled = notificationsEnabled
                 )
             }
-            PacketType.CALL_INVITE -> {
-                val plain = CryndalCrypto.decryptGcm(session.keys.rxKey, frame.payload, "call".toByteArray())
-                val obj = JSONObject(String(plain, Charsets.UTF_8))
-                val callId = obj.getString("callId")
-                val callSalt = obj.optString("callSalt", "")
-                if (callSalt.isNotEmpty()) pendingCallSalts[callId] = callSalt
-                if (_callState.value is CallState.Idle) {
-                    _callState.value = CallState.IncomingRinging(
-                        peerId = session.peerId,
-                        peerName = session.displayName,
-                        callId = callId
-                    )
-                    ringtonePlayer.startIncomingRing()
-                    CryndalNotificationHelper.showIncomingCallNotification(
-                        context = context,
-                        peerId = session.peerId,
-                        callerName = session.displayName,
-                        notificationsEnabled = notificationsEnabled
-                    )
-                    scheduleCallRingTimeout(callId, session.peerId, session.displayName, direction = "INCOMING")
-                } else {
-                    sendControlPacket(session, PacketType.CALL_DECLINE, JSONObject().put("callId", callId))
-                }
-            }
-            PacketType.CALL_ACCEPT -> {
-                val plain = CryndalCrypto.decryptGcm(session.keys.rxKey, frame.payload, "call".toByteArray())
-                val obj = JSONObject(String(plain, Charsets.UTF_8))
-                val callId = obj.getString("callId")
-                val callSalt = obj.optString("callSalt", "")
-                if (callSalt.isNotEmpty()) pendingCallSalts.putIfAbsent(callId, callSalt)
-                val current = _callState.value
-                if (current is CallState.OutgoingRinging && current.callId == callId) {
-                    callTimeoutJob?.cancel()
-                    ringtonePlayer.stop()
-                    CryndalNotificationHelper.cancelCallNotification(context)
-                    beginActiveAudioCall(session, callId, startedAt = System.currentTimeMillis())
-                }
-            }
-            PacketType.CALL_DECLINE -> {
-                callTimeoutJob?.cancel()
-                val current = _callState.value
-                if (current is CallState.OutgoingRinging && current.peerId == session.peerId) {
-                    ringtonePlayer.stop()
-                    CryndalNotificationHelper.cancelCallNotification(context)
-                    pendingCallSalts.remove(current.callId)
-                    _callState.value = CallState.Idle
-                    logCallEvent(session.peerId, session.displayName, "OUTGOING", "DECLINED", 0L)
-                }
-            }
-            PacketType.CALL_END -> {
-                callTimeoutJob?.cancel()
-                ringtonePlayer.stop()
-                CryndalNotificationHelper.cancelCallNotification(context)
-                val current = _callState.value
-                if (current is CallState.Active && current.peerId == session.peerId) {
-                    val dur = ((System.currentTimeMillis() - current.startedAtMillis) / 1000L).coerceAtLeast(1L)
-                    pendingCallSalts.remove(current.callId)
-                    voiceEngine.stopCallAudio()
-                    _callState.value = CallState.Idle
-                    logCallEvent(session.peerId, session.displayName, "INCOMING", "COMPLETED", dur)
-                } else if (current is CallState.IncomingRinging && current.peerId == session.peerId) {
-                    pendingCallSalts.remove(current.callId)
-                    _callState.value = CallState.Idle
-                    logCallEvent(session.peerId, session.displayName, "INCOMING", "MISSED", 0L)
-                }
-            }
-            PacketType.VOICE_FRAME -> {
-                voiceEngine.onEncryptedVoicePacketReceived(frame.payload)
-            }
+            else -> Unit
         }
     }
 
@@ -2322,14 +2270,30 @@ class P2pNodeManager(
 
         val now = System.currentTimeMillis()
         for (msg in pending) {
+            val isVoice = msg.type == MessageType.VOICE_NOTE
+            val voiceBytes = if (isVoice) {
+                msg.fileLocalPath?.let { p -> File(p).takeIf { it.exists() }?.readBytes() }
+            } else null
+            val voiceB64 = voiceBytes?.let { Base64.encodeToString(it, Base64.NO_WRAP) }.orEmpty()
+            if (isVoice && voiceB64.isEmpty()) continue
+
             val session = sessions[peerId]
             if (session != null) {
                 val ackDef = CompletableDeferred<Unit>()
                 pendingDirectAcks[msg.id] = ackDef
                 val payloadJson = JSONObject().apply {
                     put("id", msg.id)
+                    put("type", msg.type)
                     put("text", msg.textContent)
                     put("timestamp", msg.timestamp)
+                    if (!msg.replyToId.isNullOrBlank()) put("replyToId", msg.replyToId)
+                    if (!msg.replyToPreview.isNullOrBlank()) put("replyToPreview", msg.replyToPreview)
+                    if (!msg.replyToSender.isNullOrBlank()) put("replyToSender", msg.replyToSender)
+                    if (msg.expiresAt > 0L) put("expiresAt", msg.expiresAt)
+                    if (isVoice) {
+                        put("voiceB64", voiceB64)
+                        put("voiceDurationMs", msg.voiceDurationMs)
+                    }
                 }.toString().toByteArray(Charsets.UTF_8)
                 val deliveredDirect = runCatching {
                     val encrypted = CryndalCrypto.encryptGcm(session.keys.txKey, payloadJson, "chat".toByteArray())
@@ -2339,11 +2303,13 @@ class P2pNodeManager(
                     val acked = withTimeoutOrNull(1200L) { ackDef.await() } != null
                     pendingDirectAcks.remove(msg.id)
                     if (acked) {
-                        messageDao.updateDeliveryStatus(msg.id, DeliveryStatus.DELIVERED)
+                        val existing = messageDao.getMessageById(msg.id)
+                        if (existing?.deliveryStatus != DeliveryStatus.SEEN) {
+                            messageDao.updateDeliveryStatus(msg.id, DeliveryStatus.DELIVERED)
+                        }
                         lastRelayRetryAt.remove(msg.id)
                         continue
                     } else if (!session.isLoopbackEcho && session.transportMode != TransportMode.BLUETOOTH_MESH) {
-                        // Direct IP socket is stale; evict and fall through to cross-city relay
                         sessions.remove(peerId, session)
                         session.closeStream?.invoke()
                         updateConnectedState()
@@ -2366,12 +2332,56 @@ class P2pNodeManager(
             }
 
             lastRelayRetryAt[msg.id] = now
-            if (trySendViaMeshOrRelay(peerId, msg.id, msg.textContent, msg.timestamp, identity, peer)) {
+            val sent = if (isVoice) {
+                trySendVoiceViaRelay(peerId, msg.id, voiceB64, msg.voiceDurationMs, msg.timestamp, msg.expiresAt, identity, peer)
+            } else {
+                trySendViaMeshOrRelay(
+                    peerId = peerId,
+                    msgId = msg.id,
+                    text = msg.textContent,
+                    timestamp = msg.timestamp,
+                    identity = identity,
+                    peer = peer,
+                    replyToId = msg.replyToId.orEmpty(),
+                    replyToPreview = msg.replyToPreview.orEmpty(),
+                    replyToSender = msg.replyToSender.orEmpty(),
+                    expiresAt = msg.expiresAt
+                )
+            }
+            if (sent) {
                 messageDao.updateDeliveryStatus(msg.id, DeliveryStatus.SENT_RELAY)
             } else if (msg.deliveryStatus != DeliveryStatus.QUEUED) {
                 messageDao.updateDeliveryStatus(msg.id, DeliveryStatus.QUEUED)
             }
         }
+    }
+
+    private suspend fun trySendVoiceViaRelay(
+        peerId: String,
+        msgId: String,
+        voiceB64: String,
+        durationMs: Long,
+        timestamp: Long,
+        expiresAt: Long,
+        identity: LocalNodeIdentity,
+        peer: PeerEntity?
+    ): Boolean {
+        if (peer != null && identity.wanRendezvousEnabled && peer.relayPubHex.length == 64 && peer.identityPublicKey.isNotEmpty()) {
+            val ok = rendezvous.sendSealedVoiceNote(
+                peerRelayPubHex = peer.relayPubHex,
+                peerIdentityPubB64 = peer.identityPublicKey,
+                messageId = msgId,
+                voiceB64 = voiceB64,
+                durationMs = durationMs,
+                timestamp = timestamp,
+                expiresAt = expiresAt
+            )
+            if (ok && peer.ntfyTopic.isNotBlank()) {
+                ntfyPush.sendWakePing(identity.ntfyServerUrl, peer.ntfyTopic)
+            }
+            return ok
+        }
+        return false
     }
 
     private suspend fun trySendViaMeshOrRelay(
@@ -2380,7 +2390,11 @@ class P2pNodeManager(
         text: String,
         timestamp: Long,
         identity: LocalNodeIdentity,
-        peer: PeerEntity?
+        peer: PeerEntity?,
+        replyToId: String = "",
+        replyToPreview: String = "",
+        replyToSender: String = "",
+        expiresAt: Long = 0L
     ): Boolean {
         if (peer != null && sessions.isNotEmpty() && peer.identityPublicKey.isNotEmpty()) {
             val meshKey = deriveMeshEndToEndKey(identity.privateKeyB64, peer.identityPublicKey)
@@ -2414,24 +2428,45 @@ class P2pNodeManager(
         }
 
         if (peer != null && identity.wanRendezvousEnabled && peer.relayPubHex.length == 64 && peer.identityPublicKey.isNotEmpty()) {
-            return rendezvous.sendSealedTextMessage(
+            val ok = rendezvous.sendSealedTextMessage(
                 peerRelayPubHex = peer.relayPubHex,
                 peerIdentityPubB64 = peer.identityPublicKey,
                 messageId = msgId,
                 text = text,
-                timestamp = timestamp
+                timestamp = timestamp,
+                replyToId = replyToId,
+                replyToPreview = replyToPreview,
+                replyToSender = replyToSender,
+                expiresAt = expiresAt
             )
+            if (ok && peer.ntfyTopic.isNotBlank()) {
+                ntfyPush.sendWakePing(identity.ntfyServerUrl, peer.ntfyTopic)
+            }
+            return ok
         }
         return false
     }
 
-    suspend fun sendTextMessage(peerId: String, text: String): Result<Unit> {
+    private fun resolveExpiryTimestamp(peer: PeerEntity?, identity: LocalNodeIdentity, now: Long): Long {
+        val timerMs = peer?.disappearAfterMs?.takeIf { it > 0L } ?: identity.defaultDisappearMs
+        return if (timerMs > 0L) now + timerMs else 0L
+    }
+
+    suspend fun sendTextMessage(
+        peerId: String,
+        text: String,
+        replyToId: String? = null,
+        replyToPreview: String? = null,
+        replyToSender: String? = null
+    ): Result<Unit> {
         val clean = text.trim()
         if (clean.isEmpty()) return Result.failure(IllegalArgumentException("Empty message"))
         val identity = currentIdentity ?: return Result.failure(IllegalStateException("Profile not set up"))
         val myId = identity.nodeId
         val msgId = UUID.randomUUID().toString()
         val now = System.currentTimeMillis()
+        val peer = peerDao.getPeer(peerId)
+        val expiresAt = resolveExpiryTimestamp(peer, identity, now)
 
         messageDao.upsertMessage(
             MessageEntity(
@@ -2443,10 +2478,13 @@ class P2pNodeManager(
                 textContent = clean,
                 deliveryStatus = DeliveryStatus.QUEUED,
                 isEncryptedVerified = true,
+                replyToId = replyToId,
+                replyToPreview = replyToPreview,
+                replyToSender = replyToSender,
+                expiresAt = expiresAt,
                 timestamp = now
             )
         )
-        val peer = peerDao.getPeer(peerId)
         peer?.let {
             peerDao.upsertPeer(it.copy(lastMessagePreview = clean, lastMessageTime = now))
         }
@@ -2458,8 +2496,13 @@ class P2pNodeManager(
 
             val payloadJson = JSONObject().apply {
                 put("id", msgId)
+                put("type", MessageType.TEXT)
                 put("text", clean)
                 put("timestamp", now)
+                if (!replyToId.isNullOrBlank()) put("replyToId", replyToId)
+                if (!replyToPreview.isNullOrBlank()) put("replyToPreview", replyToPreview)
+                if (!replyToSender.isNullOrBlank()) put("replyToSender", replyToSender)
+                if (expiresAt > 0L) put("expiresAt", expiresAt)
             }.toString().toByteArray(Charsets.UTF_8)
 
             val sentDirect = runCatching {
@@ -2469,7 +2512,6 @@ class P2pNodeManager(
 
             if (sentDirect) {
                 messageDao.updateDeliveryStatus(msgId, DeliveryStatus.SENT_RELAY)
-                // Watch for direct peer ACK; if socket is half-open (friend switched city/Wi-Fi), fall back seamlessly to Relay!
                 scope.launch(Dispatchers.IO) {
                     try {
                         val acked = withTimeoutOrNull(1200L) { ackDef.await() } != null
@@ -2479,7 +2521,18 @@ class P2pNodeManager(
                             sessions.remove(peerId, session)
                             session.closeStream?.invoke()
                             updateConnectedState()
-                            val sentRelay = trySendViaMeshOrRelay(peerId, msgId, clean, now, identity, peer)
+                            val sentRelay = trySendViaMeshOrRelay(
+                                peerId = peerId,
+                                msgId = msgId,
+                                text = clean,
+                                timestamp = now,
+                                identity = identity,
+                                peer = peer,
+                                replyToId = replyToId.orEmpty(),
+                                replyToPreview = replyToPreview.orEmpty(),
+                                replyToSender = replyToSender.orEmpty(),
+                                expiresAt = expiresAt
+                            )
                             messageDao.updateDeliveryStatus(
                                 msgId,
                                 if (sentRelay) DeliveryStatus.SENT_RELAY else DeliveryStatus.QUEUED
@@ -2498,15 +2551,187 @@ class P2pNodeManager(
             }
         }
 
-        // Non-blocking background relay send so the UI never freezes or feels sluggish
         lastRelayRetryAt[msgId] = now
         scope.launch(Dispatchers.IO) {
-            if (trySendViaMeshOrRelay(peerId, msgId, clean, now, identity, peer)) {
+            if (trySendViaMeshOrRelay(
+                    peerId = peerId,
+                    msgId = msgId,
+                    text = clean,
+                    timestamp = now,
+                    identity = identity,
+                    peer = peer,
+                    replyToId = replyToId.orEmpty(),
+                    replyToPreview = replyToPreview.orEmpty(),
+                    replyToSender = replyToSender.orEmpty(),
+                    expiresAt = expiresAt
+                )
+            ) {
                 messageDao.updateDeliveryStatus(msgId, DeliveryStatus.SENT_RELAY)
             }
         }
 
         return Result.success(Unit)
+    }
+
+    suspend fun sendVoiceNote(peerId: String, audioFile: File, durationMs: Long): Result<Unit> {
+        val identity = currentIdentity ?: return Result.failure(IllegalStateException("Profile not set up"))
+        val bytes = runCatching { audioFile.readBytes() }.getOrNull()
+            ?: return Result.failure(IllegalStateException("Could not read voice note"))
+        val voiceB64 = Base64.encodeToString(bytes, Base64.NO_WRAP)
+        val msgId = UUID.randomUUID().toString()
+        val now = System.currentTimeMillis()
+        val peer = peerDao.getPeer(peerId)
+        val expiresAt = resolveExpiryTimestamp(peer, identity, now)
+
+        messageDao.upsertMessage(
+            MessageEntity(
+                id = msgId,
+                peerId = peerId,
+                senderId = identity.nodeId,
+                isOutgoing = true,
+                type = MessageType.VOICE_NOTE,
+                textContent = "Voice note",
+                fileLocalPath = audioFile.absolutePath,
+                fileMimeType = "audio/mp4",
+                fileSize = bytes.size.toLong(),
+                transferStatus = TransferStatus.COMPLETED,
+                deliveryStatus = DeliveryStatus.QUEUED,
+                isEncryptedVerified = true,
+                expiresAt = expiresAt,
+                voiceDurationMs = durationMs,
+                timestamp = now
+            )
+        )
+        peer?.let {
+            peerDao.upsertPeer(it.copy(lastMessagePreview = "Voice note", lastMessageTime = now))
+        }
+
+        val session = sessions[peerId]
+        if (session != null) {
+            val payloadJson = JSONObject().apply {
+                put("id", msgId)
+                put("type", MessageType.VOICE_NOTE)
+                put("text", "Voice note")
+                put("voiceB64", voiceB64)
+                put("voiceDurationMs", durationMs)
+                put("timestamp", now)
+                if (expiresAt > 0L) put("expiresAt", expiresAt)
+            }.toString().toByteArray(Charsets.UTF_8)
+            val sentDirect = runCatching {
+                val encrypted = CryndalCrypto.encryptGcm(session.keys.txKey, payloadJson, "chat".toByteArray())
+                writeSessionFrame(session, PacketType.CHAT_TEXT, encrypted)
+            }.isSuccess
+            if (sentDirect) {
+                messageDao.updateDeliveryStatus(msgId, DeliveryStatus.DELIVERED)
+                return Result.success(Unit)
+            }
+        }
+
+        lastRelayRetryAt[msgId] = now
+        scope.launch(Dispatchers.IO) {
+            if (trySendVoiceViaRelay(peerId, msgId, voiceB64, durationMs, now, expiresAt, identity, peer)) {
+                messageDao.updateDeliveryStatus(msgId, DeliveryStatus.SENT_RELAY)
+            }
+        }
+        return Result.success(Unit)
+    }
+
+    private fun dispatchChatAction(
+        peerId: String,
+        actionType: String,
+        messageId: String = "",
+        text: String = "",
+        emoji: String = "",
+        timestamp: Long = System.currentTimeMillis()
+    ) {
+        val identity = currentIdentity ?: return
+        scope.launch(Dispatchers.IO) {
+            val session = sessions[peerId]
+            if (session != null) {
+                val obj = JSONObject().apply {
+                    put("actionType", actionType)
+                    if (messageId.isNotEmpty()) put("messageId", messageId)
+                    if (text.isNotEmpty()) put("text", text)
+                    if (emoji.isNotEmpty()) put("emoji", emoji)
+                    put("timestamp", timestamp)
+                }.toString().toByteArray(Charsets.UTF_8)
+                runCatching {
+                    val enc = CryndalCrypto.encryptGcm(session.keys.txKey, obj, "action".toByteArray())
+                    writeSessionFrame(session, PacketType.CHAT_ACTION, enc)
+                }
+            }
+            val peer = peerDao.getPeer(peerId)
+            if (peer != null && identity.wanRendezvousEnabled && peer.relayPubHex.length == 64 && peer.identityPublicKey.isNotEmpty()) {
+                rendezvous.sendChatAction(
+                    peerRelayPubHex = peer.relayPubHex,
+                    peerIdentityPubB64 = peer.identityPublicKey,
+                    actionType = actionType,
+                    messageId = messageId,
+                    text = text,
+                    emoji = emoji,
+                    timestamp = timestamp
+                )
+            }
+        }
+    }
+
+    fun sendEditMessage(peerId: String, messageId: String, newText: String) {
+        val clean = newText.trim()
+        if (clean.isEmpty()) return
+        scope.launch(Dispatchers.IO) {
+            messageDao.updateMessageContent(messageId, clean)
+            dispatchChatAction(peerId, "EDIT", messageId = messageId, text = clean)
+        }
+    }
+
+    fun sendDeleteMessage(peerId: String, messageId: String) {
+        scope.launch(Dispatchers.IO) {
+            messageDao.getMessageById(messageId)?.fileLocalPath?.let { path ->
+                runCatching { File(path).delete() }
+            }
+            messageDao.markMessageDeleted(messageId)
+            dispatchChatAction(peerId, "DELETE", messageId = messageId)
+        }
+    }
+
+    fun toggleReaction(peerId: String, messageId: String, emoji: String) {
+        scope.launch(Dispatchers.IO) {
+            val msg = messageDao.getMessageById(messageId) ?: return@launch
+            val updated = ReactionsHelper.toggle(msg.reactionsJson, "me", emoji)
+            val myEmoji = ReactionsHelper.parse(updated)["me"].orEmpty()
+            messageDao.updateMessageReactions(messageId, updated)
+            dispatchChatAction(peerId, "REACT", messageId = messageId, emoji = myEmoji)
+        }
+    }
+
+    fun sendSeenReceipt(peerId: String, upToTimestamp: Long) {
+        val identity = currentIdentity ?: return
+        if (!identity.sendReadReceipts) return
+        dispatchChatAction(peerId, "SEEN", timestamp = upToTimestamp)
+    }
+
+    fun sendTypingIndicator(peerId: String) {
+        val identity = currentIdentity ?: return
+        if (!identity.sendTypingIndicators) return
+        val now = System.currentTimeMillis()
+        if (now - lastTypingSentAt < 2_500L) return
+        lastTypingSentAt = now
+        dispatchChatAction(peerId, "TYPING", timestamp = now)
+    }
+
+    fun togglePinMessage(peerId: String, messageId: String, pinned: Boolean) {
+        scope.launch(Dispatchers.IO) {
+            messageDao.unpinAllForPeer(peerId)
+            if (pinned) {
+                messageDao.setMessagePinned(messageId, true)
+            }
+        }
+    }
+
+    fun setDisappearTimer(peerId: String, durationMs: Long) {
+        scope.launch(Dispatchers.IO) {
+            peerDao.setDisappearTimer(peerId, durationMs)
+        }
     }
 
     fun sendFile(peerId: String, payload: OutgoingFilePayload) {
@@ -2613,519 +2838,6 @@ class P2pNodeManager(
         }
     }
 
-    fun startVoiceCall(peerId: String): Result<Unit> {
-        if (_callState.value !is CallState.Idle) {
-            return Result.failure(IllegalStateException("Another call is already active"))
-        }
-        val identity = currentIdentity
-            ?: return Result.failure(IllegalStateException("Profile not initialized"))
-        val callId = UUID.randomUUID().toString().take(8)
-        val callSalt = newCallSalt()
-        pendingCallSalts[callId] = callSalt
-        val session = sessions[peerId]
-        if (session != null) {
-            _callState.value = CallState.OutgoingRinging(
-                peerId = peerId,
-                peerName = session.displayName,
-                callId = callId
-            )
-            ringtonePlayer.startOutgoingRingback()
-            scope.launch(Dispatchers.IO) {
-                val payload = JSONObject().put("callId", callId).put("callSalt", callSalt)
-                val directSent = runCatching {
-                    sendControlPacket(session, PacketType.CALL_INVITE, payload)
-                }.isSuccess
-                if (directSent) {
-                    scheduleCallRingTimeout(callId, peerId, session.displayName, "OUTGOING")
-                    return@launch
-                }
-                // Direct socket went stale; evict and fall back seamlessly to relay call invite
-                sessions.remove(peerId, session)
-                session.closeStream?.invoke()
-                updateConnectedState()
-                startRelayVoiceCall(peerId, callId, callSalt, identity)
-            }
-            return Result.success(Unit)
-        }
-
-        scope.launch(Dispatchers.IO) {
-            startRelayVoiceCall(peerId, callId, callSalt, identity)
-        }
-        return Result.success(Unit)
-    }
-
-    private suspend fun startRelayVoiceCall(
-        peerId: String,
-        callId: String,
-        callSalt: String,
-        identity: LocalNodeIdentity
-    ) {
-        val initialPeer = peerDao.getPeer(peerId)
-        if (initialPeer == null) {
-            pendingCallSalts.remove(callId)
-            ringtonePlayer.stop()
-            _callState.value = CallState.Idle
-            _callFeedback.tryEmit("Friend info not found.")
-            return
-        }
-        if (!identity.wanRendezvousEnabled) {
-            pendingCallSalts.remove(callId)
-            ringtonePlayer.stop()
-            _callState.value = CallState.Idle
-            _callFeedback.tryEmit("Turn on Internet Lookup in Profile to call across networks.")
-            return
-        }
-        if (_callState.value !is CallState.OutgoingRinging) {
-            _callState.value = CallState.OutgoingRinging(
-                peerId = peerId,
-                peerName = initialPeer.displayName,
-                callId = callId
-            )
-            ringtonePlayer.startOutgoingRingback()
-        }
-
-        val connectedRelays = rendezvous.ensureConnectedNow(waitMs = 3000L)
-        if (connectedRelays == 0) {
-            pendingCallSalts.remove(callId)
-            ringtonePlayer.stop()
-            _callState.value = CallState.Idle
-            _callFeedback.tryEmit("No internet relay available. Check Wi-Fi or Mobile Data.")
-            return
-        }
-
-        val activeStateBefore = _callState.value
-        if (activeStateBefore !is CallState.OutgoingRinging || activeStateBefore.callId != callId) return
-
-        // Send CALL_INVITE immediately using cached snapshot so friend's phone rings right away
-        var target = initialPeer
-        var sentAtLeastOnce = false
-        val cachedStatus = _nodeStatus.value
-        if (target.relayPubHex.length == 64 && target.identityPublicKey.isNotEmpty()) {
-            sentAtLeastOnce = rendezvous.sendCallSignalConfirmed(
-                signalType = "CALL_INVITE",
-                peerRelayPubHex = target.relayPubHex,
-                peerIdentityPubB64 = target.identityPublicKey,
-                callId = callId,
-                publicIp = cachedStatus.publicIp,
-                publicUdpPort = cachedStatus.publicUdpPort,
-                localIp = cachedStatus.localAddresses.firstOrNull().orEmpty(),
-                localTcpPort = cachedStatus.tcpPort,
-                callSalt = callSalt,
-                waitMs = 2200L
-            )
-            if (target.publicIp.isNotEmpty() && target.publicUdpPort > 0) {
-                udpTransport.sendPunchBurstAsync(target.publicIp, target.publicUdpPort)
-            }
-            if (sentAtLeastOnce) {
-                scheduleCallRingTimeout(callId, peerId, target.displayName, "OUTGOING")
-            }
-        }
-
-        // Refresh STUN and friend's phone card concurrently (non-blocking for initial ring)
-        val (freshStun, freshCard) = coroutineScope {
-            val stunDef = async { udpTransport.refreshStun() }
-            val cardDef = if (initialPeer.phoneNumber.isNotBlank()) {
-                async { withTimeoutOrNull(2500L) { rendezvous.lookupPeerByPhoneNumber(initialPeer.phoneNumber) } }
-            } else null
-            stunDef.await() to cardDef?.await()
-        }
-
-        var localEndpointChanged = false
-        if (freshStun != null) {
-            localEndpointChanged = freshStun.publicIp != cachedStatus.publicIp ||
-                freshStun.publicPort != cachedStatus.publicUdpPort
-            _nodeStatus.update {
-                it.copy(
-                    publicIp = freshStun.publicIp,
-                    publicUdpPort = freshStun.publicPort,
-                    natType = freshStun.natType
-                )
-            }
-        }
-
-        var remoteEndpointChanged = false
-        if (freshCard != null) {
-            val updated = initialPeer.copy(
-                lastIp = freshCard.host.ifEmpty { initialPeer.lastIp },
-                lastPort = freshCard.port.takeIf { it > 0 } ?: initialPeer.lastPort,
-                publicIp = freshCard.publicIp?.ifEmpty { initialPeer.publicIp } ?: initialPeer.publicIp,
-                publicUdpPort = freshCard.publicUdpPort.takeIf { it > 0 } ?: initialPeer.publicUdpPort,
-                relayPubHex = freshCard.relayPubHex?.ifEmpty { initialPeer.relayPubHex } ?: initialPeer.relayPubHex,
-                identityPublicKey = freshCard.identityPubKeyB64?.ifEmpty { initialPeer.identityPublicKey } ?: initialPeer.identityPublicKey
-            )
-            remoteEndpointChanged = updated.publicIp != target.publicIp ||
-                updated.publicUdpPort != target.publicUdpPort ||
-                updated.relayPubHex != target.relayPubHex
-            target = updated
-            peerDao.upsertPeer(target)
-        }
-
-        if (target.relayPubHex.length != 64 || target.identityPublicKey.isEmpty()) {
-            pendingCallSalts.remove(callId)
-            ringtonePlayer.stop()
-            _callState.value = CallState.Idle
-            _callFeedback.tryEmit("Connect with ${target.displayName} once over same Wi-Fi or phone number first.")
-            return
-        }
-
-        val activeAfterRefresh = _callState.value
-        if (activeAfterRefresh !is CallState.OutgoingRinging || activeAfterRefresh.callId != callId) return
-
-        // Send refreshed invite if first didn't confirm or endpoints changed after STUN/card lookup
-        val st = _nodeStatus.value
-        if (!sentAtLeastOnce || localEndpointChanged || remoteEndpointChanged) {
-            val confirmed = rendezvous.sendCallSignalConfirmed(
-                signalType = "CALL_INVITE",
-                peerRelayPubHex = target.relayPubHex,
-                peerIdentityPubB64 = target.identityPublicKey,
-                callId = callId,
-                publicIp = st.publicIp,
-                publicUdpPort = st.publicUdpPort,
-                localIp = st.localAddresses.firstOrNull().orEmpty(),
-                localTcpPort = st.tcpPort,
-                callSalt = callSalt,
-                waitMs = 2600L
-            )
-            if (confirmed) {
-                sentAtLeastOnce = true
-                scheduleCallRingTimeout(callId, peerId, target.displayName, "OUTGOING")
-            }
-            if (target.publicIp.isNotEmpty() && target.publicUdpPort > 0) {
-                udpTransport.sendPunchBurstAsync(target.publicIp, target.publicUdpPort)
-            }
-        }
-
-        if (!sentAtLeastOnce) {
-            pendingCallSalts.remove(callId)
-            ringtonePlayer.stop()
-            _callState.value = CallState.Idle
-            _callFeedback.tryEmit("Could not send call ring. Please check your internet and try again.")
-            return
-        }
-
-        // Keep re-sending CALL_INVITE every 4s (up to 2 retries) while still ringing for maximum delivery reliability
-        repeat(2) {
-            delay(4000L)
-            val cur = _callState.value
-            if (cur !is CallState.OutgoingRinging || cur.callId != callId) return
-            val latestSt = _nodeStatus.value
-            rendezvous.sendCallSignal(
-                signalType = "CALL_INVITE",
-                peerRelayPubHex = target.relayPubHex,
-                peerIdentityPubB64 = target.identityPublicKey,
-                callId = callId,
-                publicIp = latestSt.publicIp,
-                publicUdpPort = latestSt.publicUdpPort,
-                localIp = latestSt.localAddresses.firstOrNull().orEmpty(),
-                localTcpPort = latestSt.tcpPort,
-                callSalt = callSalt
-            )
-            if (target.publicIp.isNotEmpty() && target.publicUdpPort > 0) {
-                udpTransport.sendPunchBurstAsync(target.publicIp, target.publicUdpPort)
-            }
-        }
-    }
-
-    fun acceptIncomingCall() {
-        callTimeoutJob?.cancel()
-        ringtonePlayer.stop()
-        CryndalNotificationHelper.cancelCallNotification(context)
-        val current = _callState.value as? CallState.IncomingRinging ?: return
-        val session = sessions[current.peerId]
-        val relaySig = pendingRelayCallPeers[current.peerId]
-        val callSalt = pendingCallSalts[current.callId].orEmpty()
-        if (session != null && relaySig == null) {
-            scope.launch(Dispatchers.IO) {
-                runCatching {
-                    val acceptObj = JSONObject().put("callId", current.callId).put("callSalt", callSalt)
-                    sendControlPacket(session, PacketType.CALL_ACCEPT, acceptObj)
-                    beginActiveAudioCall(session, current.callId, System.currentTimeMillis())
-                }.onFailure {
-                    pendingCallSalts.remove(current.callId)
-                    _callState.value = CallState.Idle
-                    _callFeedback.tryEmit("Call connection dropped.")
-                }
-            }
-            return
-        }
-
-        val identity = currentIdentity ?: run {
-            pendingCallSalts.remove(current.callId)
-            _callState.value = CallState.Idle
-            return
-        }
-        scope.launch(Dispatchers.IO) {
-            val sig = relaySig
-            val peer = peerDao.getPeer(current.peerId)
-            val relayPub = sig?.senderRelayPubHex ?: peer?.relayPubHex.orEmpty()
-            val idPub = sig?.senderIdentityPubB64 ?: peer?.identityPublicKey.orEmpty()
-            if (relayPub.length != 64 || idPub.isEmpty()) {
-                if (session != null) {
-                    val acceptObj = JSONObject().put("callId", current.callId).put("callSalt", callSalt)
-                    runCatching { sendControlPacket(session, PacketType.CALL_ACCEPT, acceptObj) }
-                    beginActiveAudioCall(session, current.callId, System.currentTimeMillis())
-                } else {
-                    pendingCallSalts.remove(current.callId)
-                    _callState.value = CallState.Idle
-                    _callFeedback.tryEmit("Unable to answer call: missing peer key.")
-                }
-                return@launch
-            }
-            // If direct session is already warm, notify over direct immediately too while also sending relay ACCEPT
-            if (session != null) {
-                val acceptObj = JSONObject().put("callId", current.callId).put("callSalt", callSalt)
-                runCatching { sendControlPacket(session, PacketType.CALL_ACCEPT, acceptObj) }
-            }
-            val stun = udpTransport.refreshStun()
-            if (stun != null) {
-                _nodeStatus.update {
-                    it.copy(
-                        publicIp = stun.publicIp,
-                        publicUdpPort = stun.publicPort,
-                        natType = stun.natType
-                    )
-                }
-            }
-            val st = _nodeStatus.value
-            rendezvous.sendCallSignalConfirmed(
-                signalType = "CALL_ACCEPT",
-                peerRelayPubHex = relayPub,
-                peerIdentityPubB64 = idPub,
-                callId = current.callId,
-                publicIp = st.publicIp,
-                publicUdpPort = st.publicUdpPort,
-                localIp = st.localAddresses.firstOrNull().orEmpty(),
-                localTcpPort = st.tcpPort,
-                callSalt = callSalt,
-                waitMs = 2500L
-            )
-
-            // Wait for already-warming direct session or actively punch back concurrently
-            val readySession = session ?: if (sig != null) {
-                ensureDirectSessionForCall(sig, identity)
-            } else {
-                var found: PeerSession? = null
-                repeat(12) {
-                    found = sessions[current.peerId]
-                    if (found != null) return@repeat
-                    delay(300)
-                }
-                found
-            }
-            if (readySession != null) {
-                beginActiveAudioCall(readySession, current.callId, System.currentTimeMillis())
-            } else {
-                pendingCallSalts.remove(current.callId)
-                _callState.value = CallState.Idle
-                _callFeedback.tryEmit("Could not open direct voice tunnel. Try Wi-Fi or hotspot.")
-                logCallEvent(current.peerId, current.peerName, "INCOMING", "MISSED", 0L)
-            }
-        }
-    }
-
-    fun declineIncomingCall() {
-        callTimeoutJob?.cancel()
-        ringtonePlayer.stop()
-        CryndalNotificationHelper.cancelCallNotification(context)
-        val current = _callState.value as? CallState.IncomingRinging ?: return
-        pendingCallSalts.remove(current.callId)
-        val session = sessions[current.peerId]
-        val sig = pendingRelayCallPeers.remove(current.peerId)
-        _callState.value = CallState.Idle
-        scope.launch(Dispatchers.IO) {
-            if (session != null) {
-                runCatching {
-                    sendControlPacket(session, PacketType.CALL_DECLINE, JSONObject().put("callId", current.callId))
-                }
-            } else {
-                val peer = peerDao.getPeer(current.peerId)
-                val relayPub = sig?.senderRelayPubHex ?: peer?.relayPubHex.orEmpty()
-                val idPub = sig?.senderIdentityPubB64 ?: peer?.identityPublicKey.orEmpty()
-                if (relayPub.length == 64 && idPub.isNotEmpty()) {
-                    val st = _nodeStatus.value
-                    rendezvous.sendCallSignal(
-                        signalType = "CALL_DECLINE",
-                        peerRelayPubHex = relayPub,
-                        peerIdentityPubB64 = idPub,
-                        callId = current.callId,
-                        publicIp = st.publicIp,
-                        publicUdpPort = st.publicUdpPort,
-                        localIp = st.localAddresses.firstOrNull().orEmpty(),
-                        localTcpPort = st.tcpPort
-                    )
-                }
-            }
-            logCallEvent(current.peerId, current.peerName, "INCOMING", "DECLINED", 0L)
-        }
-    }
-
-    fun endActiveCall() {
-        callTimeoutJob?.cancel()
-        ringtonePlayer.stop()
-        CryndalNotificationHelper.cancelCallNotification(context)
-        val current = _callState.value
-        val (peerId, peerName, callId, startedAt) = when (current) {
-            is CallState.Active -> Quad(current.peerId, current.peerName, current.callId, current.startedAtMillis)
-            is CallState.OutgoingRinging -> Quad(current.peerId, current.peerName, current.callId, 0L)
-            is CallState.IncomingRinging -> Quad(current.peerId, current.peerName, current.callId, 0L)
-            CallState.Idle -> return
-        }
-        pendingCallSalts.remove(callId)
-        voiceEngine.stopCallAudio()
-        _callState.value = CallState.Idle
-        val session = sessions[peerId]
-        val sig = pendingRelayCallPeers.remove(peerId)
-        scope.launch(Dispatchers.IO) {
-            if (session != null) {
-                runCatching {
-                    sendControlPacket(session, PacketType.CALL_END, JSONObject().put("callId", callId))
-                }
-            }
-            val peer = peerDao.getPeer(peerId)
-            val relayPub = sig?.senderRelayPubHex ?: peer?.relayPubHex.orEmpty()
-            val idPub = sig?.senderIdentityPubB64 ?: peer?.identityPublicKey.orEmpty()
-            if (currentIdentity?.wanRendezvousEnabled == true && relayPub.length == 64 && idPub.isNotEmpty()) {
-                val st = _nodeStatus.value
-                rendezvous.sendCallSignal(
-                    signalType = "CALL_END",
-                    peerRelayPubHex = relayPub,
-                    peerIdentityPubB64 = idPub,
-                    callId = callId,
-                    publicIp = st.publicIp,
-                    publicUdpPort = st.publicUdpPort,
-                    localIp = st.localAddresses.firstOrNull().orEmpty(),
-                    localTcpPort = st.tcpPort
-                )
-            }
-            val duration = if (startedAt > 0L) ((System.currentTimeMillis() - startedAt) / 1000L).coerceAtLeast(1L) else 0L
-            val status = if (startedAt > 0L) "COMPLETED" else "MISSED"
-            val dir = if (current is CallState.IncomingRinging) "INCOMING" else "OUTGOING"
-            logCallEvent(peerId, peerName, dir, status, duration)
-        }
-    }
-
-    fun toggleMute() {
-        val current = _callState.value as? CallState.Active ?: return
-        val next = !current.isMuted
-        voiceEngine.setMuted(next)
-        _callState.value = current.copy(isMuted = next)
-    }
-
-    fun toggleSpeaker() {
-        val current = _callState.value as? CallState.Active ?: return
-        val next = !current.isSpeakerOn
-        voiceEngine.setSpeakerphone(next)
-        _callState.value = current.copy(isSpeakerOn = next)
-    }
-
-    private fun newCallSalt(): String {
-        val bytes = ByteArray(16)
-        secureRandom.nextBytes(bytes)
-        return Base64.encodeToString(bytes, Base64.URL_SAFE or Base64.NO_WRAP or Base64.NO_PADDING)
-    }
-
-    private suspend fun resolveCallVoiceKey(
-        peerId: String,
-        callId: String,
-        fallbackSession: PeerSession
-    ): SecretKey {
-        val identity = currentIdentity ?: return fallbackSession.keys.voiceKey
-        val salt = pendingCallSalts[callId] ?: return fallbackSession.keys.voiceKey
-        val peerPub = peerDao.getPeer(peerId)?.identityPublicKey
-            ?: pendingRelayCallPeers[peerId]?.senderIdentityPubB64
-            ?: return fallbackSession.keys.voiceKey
-        val localPriv = runCatching { CryndalCrypto.decodePrivateKey(identity.privateKeyB64) }.getOrNull()
-            ?: return fallbackSession.keys.voiceKey
-        return CryndalCrypto.deriveCallVoiceKey(localPriv, peerPub, callId, salt)
-            ?: fallbackSession.keys.voiceKey
-    }
-
-    private fun beginActiveAudioCall(session: PeerSession, callId: String, startedAt: Long) {
-        ringtonePlayer.stop()
-        _callState.value = CallState.Active(
-            peerId = session.peerId,
-            peerName = session.displayName,
-            callId = callId,
-            startedAtMillis = startedAt
-        )
-        scope.launch(Dispatchers.IO) {
-            val unifiedVoiceKey = resolveCallVoiceKey(session.peerId, callId, session)
-            val current = _callState.value
-            if (current !is CallState.Active || current.callId != callId) return@launch
-            val useUdpTransport = session.transportMode == TransportMode.WAN_UDP || session.streamOut == null
-            voiceEngine.startCallAudio(
-                voiceKey = unifiedVoiceKey,
-                useUdpTransport = useUdpTransport,
-                remoteHost = session.host,
-                remoteUdpPort = session.remoteUdpPort,
-                sendUdpVoice = { encryptedVoice, host, port ->
-                    udpTransport.sendVoiceDatagram(encryptedVoice, host, port)
-                },
-                sendTcpFallback = { encryptedVoice ->
-                    session.streamOut?.let { out ->
-                        runCatching {
-                            P2pFraming.writeFrame(out, PacketType.VOICE_FRAME, encryptedVoice)
-                            true
-                        }.getOrDefault(false)
-                    } ?: false
-                },
-                sendKeepalive = {
-                    if (session.host.isNotEmpty() && session.remoteUdpPort > 0) {
-                        udpTransport.sendKeepalivePunch(session.host, session.remoteUdpPort)
-                    }
-                }
-            )
-        }
-    }
-
-    private suspend fun sendControlPacket(session: PeerSession, packetType: Byte, obj: JSONObject) {
-        val encrypted = CryndalCrypto.encryptGcm(
-            key = session.keys.txKey,
-            plaintext = obj.toString().toByteArray(Charsets.UTF_8),
-            aad = "call".toByteArray()
-        )
-        writeSessionFrame(session, packetType, encrypted)
-    }
-
-    private suspend fun logCallEvent(
-        peerId: String,
-        peerName: String,
-        direction: String,
-        status: String,
-        durationSeconds: Long
-    ) {
-        val now = System.currentTimeMillis()
-        callLogDao.insertCallLog(
-            CallLogEntity(
-                id = UUID.randomUUID().toString(),
-                peerId = peerId,
-                peerName = peerName,
-                direction = direction,
-                status = status,
-                durationSeconds = durationSeconds,
-                timestamp = now
-            )
-        )
-        val label = when {
-            status == "COMPLETED" && durationSeconds > 0 ->
-                "Encrypted Voice Call · %02d:%02d".format(durationSeconds / 60, durationSeconds % 60)
-            status == "DECLINED" -> "Voice Call Declined"
-            else -> "Missed Voice Call"
-        }
-        messageDao.upsertMessage(
-            MessageEntity(
-                id = "call_${UUID.randomUUID()}",
-                peerId = peerId,
-                senderId = peerId,
-                isOutgoing = direction == "OUTGOING",
-                type = MessageType.CALL_EVENT,
-                textContent = label,
-                isEncryptedVerified = true,
-                timestamp = now
-            )
-        )
-    }
-
     private suspend fun runEchoResponderLoop(
         input: DataInputStream,
         out: DataOutputStream,
@@ -3177,19 +2889,8 @@ class P2pNodeManager(
                             P2pFraming.writeFrame(out, PacketType.CHAT_TEXT, encryptedAck)
                         }
                     }
-                    PacketType.CALL_INVITE -> {
-                        val plain = CryndalCrypto.decryptGcm(keys.rxKey, frame.payload, "call".toByteArray())
-                        val obj = JSONObject(String(plain, Charsets.UTF_8))
-                        delay(450)
-                        val accept = CryndalCrypto.encryptGcm(
-                            keys.txKey,
-                            JSONObject().put("callId", obj.getString("callId")).toString().toByteArray(),
-                            "call".toByteArray()
-                        )
-                        P2pFraming.writeFrame(out, PacketType.CALL_ACCEPT, accept)
-                    }
-                    PacketType.VOICE_FRAME -> P2pFraming.writeFrame(out, PacketType.VOICE_FRAME, frame.payload)
                     PacketType.PING -> P2pFraming.writeFrame(out, PacketType.PONG, ByteArray(0))
+                    else -> Unit
                 }
             }
         } catch (_: Exception) {
@@ -3266,6 +2967,7 @@ class P2pNodeManager(
                 }
             }.getOrNull()
             try {
+                runCatching { messageDao.deleteExpiredMessages(System.currentTimeMillis()) }
                 if (identity.wanRendezvousEnabled) {
                     rendezvous.ensureConnectedNow(waitMs = 3000L)
                     rendezvous.pollStoredEventsNow(force = true)
@@ -3280,20 +2982,23 @@ class P2pNodeManager(
     }
 
     fun shutdown() {
-        callTimeoutJob?.cancel()
         networkRefreshJob?.cancel()
         networkCallback?.let { cb ->
             runCatching { connectivityManager.unregisterNetworkCallback(cb) }
         }
         networkCallback = null
-        ringtonePlayer.stop()
+        typingClearJobs.values.forEach { it.cancel() }
+        typingClearJobs.clear()
+        _typingPeerIds.value = emptySet()
+        voiceNotes.cancelRecording()
+        voiceNotes.stopPlayback()
+        ntfyPush.stop()
         stopDiscovery()
         unregisterNsd()
         bluetoothMesh.stop()
         wifiDirectMesh.stop()
         rendezvous.stop()
         wanMaintainJob?.cancel()
-        voiceEngine.stopCallAudio()
         udpTransport.stop()
         acceptJob?.cancel()
         runCatching { serverSocket?.close() }
@@ -3301,9 +3006,6 @@ class P2pNodeManager(
         sessions.clear()
         udpSessionsByAddr.clear()
         lastUdpHelloReplies.clear()
-        pendingCallSalts.clear()
         updateConnectedState()
     }
-
-    private data class Quad<A, B, C, D>(val first: A, val second: B, val third: C, val fourth: D)
 }
