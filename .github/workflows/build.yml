@@ -11,7 +11,7 @@ permissions:
 
 jobs:
   build:
-    name: Build experimental release APK
+    name: Build release APK
     runs-on: ubuntu-latest
     steps:
       - name: Checkout
@@ -58,7 +58,7 @@ jobs:
         run: |
           mkdir -p out
           VERSION=$(grep -m1 'versionName' app/build.gradle.kts | sed 's/.*"\(.*\)".*/\1/')
-          APK="out/CryndalChat-${VERSION}-experimental.apk"
+          APK="out/CryndalChat-${VERSION}.apk"
           cp app/build/outputs/apk/release/app-release.apk "$APK"
           BT=$(ls -d "${ANDROID_HOME:-/usr/local/lib/android/sdk}"/build-tools/* | sort -V | tail -n1)
           echo "== package info =="
@@ -72,7 +72,7 @@ jobs:
       - name: Upload APK
         uses: actions/upload-artifact@v4
         with:
-          name: CryndalChat-experimental-release-apk
+          name: CryndalChat-release-apk
           path: |
             out/*.apk
             out/SHA256SUMS.txt
