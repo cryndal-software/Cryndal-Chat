@@ -16,8 +16,8 @@ android {
     applicationId = "com.cryndal.chat"
     minSdk = 24
     targetSdk = 36
-    versionCode = 3
-    versionName = "1.0.2"
+    versionCode = 4
+    versionName = "1.0.3"
     val updateRepo = (System.getenv("CRYNDAL_UPDATE_REPO") ?: "").replace("\"", "\\\"")
     buildConfigField("String", "UPDATE_REPO", "\"$updateRepo\"")
 
