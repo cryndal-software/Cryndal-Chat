@@ -52,6 +52,7 @@ data class RendezvousSignal(
     val messageId: String = "",
     val text: String = "",
     val callId: String = "",
+    val callSalt: String = "",
     val timestamp: Long = System.currentTimeMillis()
 )
 
@@ -523,7 +524,8 @@ class DecentralizedRendezvous(
         publicIp: String,
         publicUdpPort: Int,
         localIp: String,
-        localTcpPort: Int
+        localTcpPort: Int,
+        callSalt: String = ""
     ): Boolean {
         if (sockets.isEmpty()) return false
         val now = System.currentTimeMillis()
@@ -538,6 +540,7 @@ class DecentralizedRendezvous(
             localIp = localIp,
             localTcpPort = localTcpPort,
             callId = callId,
+            callSalt = callSalt,
             timestamp = now,
             includeProfileMedia = false
         )
@@ -551,6 +554,7 @@ class DecentralizedRendezvous(
             localIp = localIp,
             localTcpPort = localTcpPort,
             callId = callId,
+            callSalt = callSalt,
             timestamp = now,
             extraTagD = "cryndal-call:$callId:$signalType",
             includeProfileMedia = false
@@ -567,6 +571,7 @@ class DecentralizedRendezvous(
         publicUdpPort: Int,
         localIp: String,
         localTcpPort: Int,
+        callSalt: String = "",
         waitMs: Long = 2800L
     ): Boolean {
         ensureConnectedNow(waitMs = 3000L)
@@ -583,6 +588,7 @@ class DecentralizedRendezvous(
             localIp = localIp,
             localTcpPort = localTcpPort,
             callId = callId,
+            callSalt = callSalt,
             timestamp = now,
             includeProfileMedia = false
         )
@@ -597,6 +603,7 @@ class DecentralizedRendezvous(
             localIp = localIp,
             localTcpPort = localTcpPort,
             callId = callId,
+            callSalt = callSalt,
             timestamp = now,
             extraTagD = "cryndal-call:$callId:$signalType",
             includeProfileMedia = false
@@ -625,6 +632,7 @@ class DecentralizedRendezvous(
         messageId: String = "",
         text: String = "",
         callId: String = "",
+        callSalt: String = "",
         timestamp: Long = System.currentTimeMillis(),
         extraTagD: String? = null,
         includeProfileMedia: Boolean = (signalType == "BEACON")
@@ -653,6 +661,7 @@ class DecentralizedRendezvous(
             if (messageId.isNotEmpty()) put("msgId", messageId)
             if (text.isNotEmpty()) put("txt", text)
             if (callId.isNotEmpty()) put("callId", callId)
+            if (callSalt.isNotEmpty()) put("callSalt", callSalt)
             put("ts", timestamp)
         }.toString().toByteArray(Charsets.UTF_8)
 
@@ -923,6 +932,7 @@ class DecentralizedRendezvous(
             messageId = obj.optString("msgId"),
             text = obj.optString("txt"),
             callId = obj.optString("callId"),
+            callSalt = obj.optString("callSalt"),
             timestamp = obj.optLong("ts", System.currentTimeMillis())
         )
         onSignalReceived(signal)

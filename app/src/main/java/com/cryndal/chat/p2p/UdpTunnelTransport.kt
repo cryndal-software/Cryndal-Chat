@@ -46,6 +46,7 @@ class UdpTunnelTransport(
 
     private val pendingStunResponses =
         ConcurrentHashMap<String, Pair<ByteArray, CompletableDeferred<Pair<String, Int>?>>>()
+    private val resolvedVoiceTargets = ConcurrentHashMap<String, InetSocketAddress>()
 
     fun startAndDiscoverStun(): Pair<Int, StunEndpoint?> {
         stop()
@@ -261,13 +262,27 @@ class UdpTunnelTransport(
 
     fun sendVoiceDatagram(encryptedVoice: ByteArray, host: String, port: Int): Boolean {
         if (host.isBlank() || port <= 0) return false
-        return runCatching {
-            val target = InetSocketAddress(InetAddress.getByName(host), port)
-            val bytes = ByteArray(1 + encryptedVoice.size)
-            bytes[0] = TYPE_VOICE
-            System.arraycopy(encryptedVoice, 0, bytes, 1, encryptedVoice.size)
-            sendRaw(bytes, target)
-        }.getOrDefault(false)
+        val cacheKey = "$host:$port"
+        val target = resolvedVoiceTargets[cacheKey] ?: runCatching {
+            InetSocketAddress(InetAddress.getByName(host), port).also {
+                resolvedVoiceTargets[cacheKey] = it
+            }
+        }.getOrNull() ?: return false
+        val bytes = ByteArray(1 + encryptedVoice.size)
+        bytes[0] = TYPE_VOICE
+        System.arraycopy(encryptedVoice, 0, bytes, 1, encryptedVoice.size)
+        return sendRaw(bytes, target)
+    }
+
+    fun sendKeepalivePunch(host: String, port: Int) {
+        if (host.isBlank() || port <= 0) return
+        val cacheKey = "$host:$port"
+        val target = resolvedVoiceTargets[cacheKey] ?: runCatching {
+            InetSocketAddress(InetAddress.getByName(host), port).also {
+                resolvedVoiceTargets[cacheKey] = it
+            }
+        }.getOrNull() ?: return
+        sendRaw(byteArrayOf(TYPE_PUNCH, 0), target)
     }
 
     private fun sendRaw(bytes: ByteArray, target: InetSocketAddress): Boolean {
@@ -289,6 +304,7 @@ class UdpTunnelTransport(
         pendingAcks.clear()
         pendingPunchAcks.clear()
         pendingStunResponses.clear()
+        resolvedVoiceTargets.clear()
         receivedSeqs.clear()
     }
 }

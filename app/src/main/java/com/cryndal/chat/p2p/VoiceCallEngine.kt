@@ -11,6 +11,7 @@ import android.media.AudioRecord
 import android.media.AudioTrack
 import android.media.MediaRecorder
 import android.media.audiofx.AcousticEchoCanceler
+import android.media.audiofx.AutomaticGainControl
 import android.media.audiofx.NoiseSuppressor
 import android.os.Build
 import com.cryndal.chat.crypto.CryndalCrypto
@@ -19,6 +20,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.channels.BufferOverflow
 import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -64,7 +66,8 @@ class VoiceCallEngine(
         remoteHost: String,
         remoteUdpPort: Int,
         sendUdpVoice: (ByteArray, String, Int) -> Boolean,
-        sendTcpFallback: (ByteArray) -> Boolean
+        sendTcpFallback: (ByteArray) -> Boolean,
+        sendKeepalive: (() -> Unit)? = null
     ) {
         stopCallAudio()
         activeVoiceKey = voiceKey
@@ -79,7 +82,7 @@ class VoiceCallEngine(
             SAMPLE_RATE,
             AudioFormat.CHANNEL_OUT_MONO,
             AudioFormat.ENCODING_PCM_16BIT
-        ).coerceAtLeast(FRAME_BYTES * 8)
+        ).coerceAtLeast(FRAME_BYTES * 10)
 
         val track = runCatching {
             AudioTrack.Builder()
@@ -106,9 +109,10 @@ class VoiceCallEngine(
             runCatching { track?.play() }
         }
 
-        val rxChannel = Channel<ByteArray>(capacity = 8, onBufferOverflow = BufferOverflow.DROP_OLDEST)
+        val rxChannel = Channel<ByteArray>(capacity = 14, onBufferOverflow = BufferOverflow.DROP_OLDEST)
         playbackChannel = rxChannel
         playbackJob = scope.launch(Dispatchers.IO) {
+            var lastPlayedSeq = -1L
             for (encryptedFrame in rxChannel) {
                 if (!running.get()) break
                 val key = activeVoiceKey ?: continue
@@ -119,6 +123,12 @@ class VoiceCallEngine(
                         aad = "voice".toByteArray()
                     )
                     if (plain.size <= 8) return@runCatching
+                    val seq = ByteBuffer.wrap(plain, 0, 8).long
+                    // Drop duplicate or ancient out-of-order UDP voice packets to prevent crackle
+                    if (lastPlayedSeq >= 0L && seq <= lastPlayedSeq && (lastPlayedSeq - seq) < 50L) {
+                        return@runCatching
+                    }
+                    lastPlayedSeq = seq
                     val pcm = plain.copyOfRange(8, plain.size)
                     _remoteLevel.value = computeRmsLevel(pcm)
                     synchronized(trackLock) {
@@ -135,11 +145,16 @@ class VoiceCallEngine(
         }
 
         recordJob = scope.launch(Dispatchers.IO) {
+            // Brief settle so ringtone AudioTrack releases cleanly on MediaTek/Transsion HALs
+            delay(80L)
+            if (!isActive || !running.get()) return@launch
+            configureAudioMode(inCall = true, speaker = false)
+
             val minRecBuf = AudioRecord.getMinBufferSize(
                 SAMPLE_RATE,
                 AudioFormat.CHANNEL_IN_MONO,
                 AudioFormat.ENCODING_PCM_16BIT
-            ).coerceAtLeast(FRAME_BYTES * 6)
+            ).coerceAtLeast(FRAME_BYTES * 8)
 
             val initialRecorder = createRecorder(MediaRecorder.AudioSource.VOICE_COMMUNICATION, minRecBuf)
                 ?: createRecorder(MediaRecorder.AudioSource.MIC, minRecBuf)
@@ -149,6 +164,7 @@ class VoiceCallEngine(
 
             var aec: AcousticEchoCanceler? = null
             var ns: NoiseSuppressor? = null
+            var agc: AutomaticGainControl? = null
             fun attachFx(sessionId: Int) {
                 runCatching {
                     aec?.release()
@@ -162,12 +178,19 @@ class VoiceCallEngine(
                         ns = NoiseSuppressor.create(sessionId)?.apply { enabled = true }
                     }
                 }
+                runCatching {
+                    agc?.release()
+                    if (AutomaticGainControl.isAvailable()) {
+                        agc = AutomaticGainControl.create(sessionId)?.apply { enabled = true }
+                    }
+                }
             }
             attachFx(activeRecorder.audioSessionId)
 
             val pcmBuffer = ByteArray(FRAME_BYTES)
             var sequence = 0L
             var silentFrames = 0
+            var mutedFrames = 0
             var switchedToMicFallback = false
 
             try {
@@ -178,16 +201,22 @@ class VoiceCallEngine(
                         if (muted.get()) {
                             _localLevel.value = 0f
                             silentFrames = 0
+                            mutedFrames++
+                            // Keep carrier NAT UDP pinhole alive during silence/mute
+                            if (mutedFrames % 100 == 0) {
+                                sendKeepalive?.invoke()
+                            }
                             continue
                         }
+                        mutedFrames = 0
                         val sampleBytes = if (read == pcmBuffer.size) pcmBuffer else pcmBuffer.copyOf(read)
                         val rms = computeRmsLevel(sampleBytes)
                         _localLevel.value = rms
 
-                        // Fallback to MIC if some OEM firmware outputs zeroed frames from VOICE_COMMUNICATION
+                        // Fallback quickly to MIC if OEM firmware (e.g., XOS/itel/MediaTek) outputs zeroed frames on VOICE_COMMUNICATION
                         if (!switchedToMicFallback && rms == 0f) {
                             silentFrames++
-                            if (silentFrames >= 30) {
+                            if (silentFrames >= 15) {
                                 switchedToMicFallback = true
                                 val fallback = createRecorder(MediaRecorder.AudioSource.MIC, minRecBuf)
                                 if (fallback != null) {
@@ -232,6 +261,7 @@ class VoiceCallEngine(
                 runCatching { activeRecorder.stop() }
                 runCatching { aec?.release() }
                 runCatching { ns?.release() }
+                runCatching { agc?.release() }
                 runCatching { activeRecorder.release() }
             }
         }

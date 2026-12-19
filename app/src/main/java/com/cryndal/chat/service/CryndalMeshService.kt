@@ -9,7 +9,6 @@ import android.content.pm.ServiceInfo
 import android.net.wifi.WifiManager
 import android.os.Build
 import android.os.IBinder
-import android.os.PowerManager
 import android.os.SystemClock
 import androidx.core.content.ContextCompat
 import com.cryndal.chat.CryndalApp
@@ -24,14 +23,14 @@ import kotlinx.coroutines.launch
 /**
  * Foreground Service keeping Cryndal Chat's P2P listeners, Nostr relay subscriptions,
  * Bluetooth/Wi-Fi Direct offline mesh, and queued message outbox active in the background.
- * Includes WakeLock/WifiLock and OEM task-removal self-recovery so background mode
- * stays alive reliably across Xiaomi/Oppo/Vivo/Samsung firmware.
+ * Uses remoteMessaging on Android 14+ (no 6h dataSync timeout cap), avoids holding a
+ * persistent PARTIAL_WAKE_LOCK (which triggers Transsion XOS / itel OS / HiOS battery killers),
+ * and pairs with CryndalKeepAliveJobService + allowWhileIdle alarm recovery.
  */
 class CryndalMeshService : Service() {
 
     private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private var statusJob: Job? = null
-    private var wakeLock: PowerManager.WakeLock? = null
     private var wifiLock: WifiManager.WifiLock? = null
     @Volatile
     private var backgroundEnabled = true
@@ -45,6 +44,7 @@ class CryndalMeshService : Service() {
         }
 
         fun stop(context: Context) {
+            CryndalKeepAliveJobService.cancel(context)
             runCatching {
                 context.stopService(Intent(context, CryndalMeshService::class.java))
             }
@@ -60,17 +60,28 @@ class CryndalMeshService : Service() {
             this,
             "Ready for offline mesh & cross-city chats"
         )
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-            startForeground(
-                CryndalNotificationHelper.NOTIF_ID_SERVICE,
-                initialNotif,
-                ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC
-            )
-        } else {
-            startForeground(CryndalNotificationHelper.NOTIF_ID_SERVICE, initialNotif)
+        when {
+            Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE -> {
+                startForeground(
+                    CryndalNotificationHelper.NOTIF_ID_SERVICE,
+                    initialNotif,
+                    ServiceInfo.FOREGROUND_SERVICE_TYPE_REMOTE_MESSAGING
+                )
+            }
+            Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q -> {
+                startForeground(
+                    CryndalNotificationHelper.NOTIF_ID_SERVICE,
+                    initialNotif,
+                    ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC
+                )
+            }
+            else -> {
+                startForeground(CryndalNotificationHelper.NOTIF_ID_SERVICE, initialNotif)
+            }
         }
 
-        acquireLocks()
+        acquireWifiLock()
+        CryndalKeepAliveJobService.schedule(applicationContext)
 
         val app = application as CryndalApp
         serviceScope.launch {
@@ -78,6 +89,9 @@ class CryndalMeshService : Service() {
             backgroundEnabled = id.backgroundServiceEnabled
             if (id.isInitialized && id.backgroundServiceEnabled) {
                 app.p2pManager.startNode(id)
+                app.p2pManager.onBackgroundHeartbeat()
+            } else {
+                CryndalKeepAliveJobService.cancel(applicationContext)
             }
         }
 
@@ -100,31 +114,42 @@ class CryndalMeshService : Service() {
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        val app = application as? CryndalApp
+        serviceScope.launch {
+            val id = app?.preferences?.nodeIdentityFlow?.first()
+            if (id != null && id.isInitialized && id.backgroundServiceEnabled) {
+                backgroundEnabled = true
+                CryndalKeepAliveJobService.schedule(applicationContext)
+                app.p2pManager.onBackgroundHeartbeat()
+            }
+        }
         return START_STICKY
+    }
+
+    override fun onTimeout(startId: Int, fgsType: Int) {
+        if (backgroundEnabled) {
+            CryndalKeepAliveJobService.schedule(applicationContext)
+            scheduleRestartAlarm()
+        }
+        stopSelf(startId)
     }
 
     override fun onTaskRemoved(rootIntent: Intent?) {
         if (backgroundEnabled) {
+            CryndalKeepAliveJobService.schedule(applicationContext)
             scheduleRestartAlarm()
         }
         super.onTaskRemoved(rootIntent)
     }
 
     override fun onDestroy() {
-        releaseLocks()
+        releaseWifiLock()
         statusJob?.cancel()
         serviceScope.cancel()
         super.onDestroy()
     }
 
-    private fun acquireLocks() {
-        runCatching {
-            val pm = getSystemService(Context.POWER_SERVICE) as PowerManager
-            wakeLock = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "cryndal:mesh_wakelock").apply {
-                setReferenceCounted(false)
-                acquire(6 * 60 * 60 * 1000L)
-            }
-        }
+    private fun acquireWifiLock() {
         runCatching {
             val wm = applicationContext.getSystemService(Context.WIFI_SERVICE) as WifiManager
             @Suppress("DEPRECATION")
@@ -140,11 +165,7 @@ class CryndalMeshService : Service() {
         }
     }
 
-    private fun releaseLocks() {
-        runCatching {
-            if (wakeLock?.isHeld == true) wakeLock?.release()
-        }
-        wakeLock = null
+    private fun releaseWifiLock() {
         runCatching {
             if (wifiLock?.isHeld == true) wifiLock?.release()
         }
@@ -163,11 +184,8 @@ class CryndalMeshService : Service() {
                 PendingIntent.FLAG_ONE_SHOT or PendingIntent.FLAG_IMMUTABLE
             )
             val am = getSystemService(Context.ALARM_SERVICE) as AlarmManager
-            am.set(
-                AlarmManager.ELAPSED_REALTIME_WAKEUP,
-                SystemClock.elapsedRealtime() + 2500L,
-                pi
-            )
+            val triggerAt = SystemClock.elapsedRealtime() + 2500L
+            am.setAndAllowWhileIdle(AlarmManager.ELAPSED_REALTIME_WAKEUP, triggerAt, pi)
         }
     }
 }

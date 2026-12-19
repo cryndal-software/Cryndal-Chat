@@ -17,11 +17,15 @@ class CryndalRestartReceiver : BroadcastReceiver() {
 
     companion object {
         const val ACTION_RESTART_MESH = "com.cryndal.chat.ACTION_RESTART_MESH"
+        private const val ACTION_QUICKBOOT_POWERON = "android.intent.action.QUICKBOOT_POWERON"
+        private const val ACTION_HTC_QUICKBOOT_POWERON = "com.htc.intent.action.QUICKBOOT_POWERON"
     }
 
     override fun onReceive(context: Context, intent: Intent?) {
         val action = intent?.action ?: return
         if (action != Intent.ACTION_BOOT_COMPLETED &&
+            action != ACTION_QUICKBOOT_POWERON &&
+            action != ACTION_HTC_QUICKBOOT_POWERON &&
             action != Intent.ACTION_MY_PACKAGE_REPLACED &&
             action != ACTION_RESTART_MESH
         ) {
@@ -33,6 +37,7 @@ class CryndalRestartReceiver : BroadcastReceiver() {
                 val app = context.applicationContext as? CryndalApp
                 val id = app?.preferences?.nodeIdentityFlow?.first()
                 if (id != null && id.isInitialized && id.backgroundServiceEnabled) {
+                    CryndalKeepAliveJobService.schedule(context.applicationContext)
                     CryndalMeshService.start(context.applicationContext)
                 }
             } finally {

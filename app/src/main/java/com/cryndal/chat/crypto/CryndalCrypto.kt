@@ -133,6 +133,29 @@ object CryndalCrypto {
         )
     }
 
+    /**
+     * Derives a unique per-call AES-256-GCM voice key guaranteed to match on both peers
+     * regardless of whether audio flows over LAN TCP, WAN TCP, or WAN UDP, or if handshakes race.
+     */
+    fun deriveCallVoiceKey(
+        localIdentityPrivate: PrivateKey,
+        remoteIdentityPublicB64: String,
+        callId: String,
+        callSalt: String
+    ): SecretKey? {
+        if (remoteIdentityPublicB64.isBlank() || callId.isBlank() || callSalt.isBlank()) return null
+        return runCatching {
+            val remotePub = decodePublicKey(remoteIdentityPublicB64)
+            val agreement = KeyAgreement.getInstance("ECDH")
+            agreement.init(localIdentityPrivate)
+            agreement.doPhase(remotePub, true)
+            val secret = agreement.generateSecret()
+            val mac = Mac.getInstance("HmacSHA256")
+            mac.init(SecretKeySpec("cryndal-call-voice-v2|$callId|$callSalt".toByteArray(Charsets.UTF_8), "HmacSHA256"))
+            SecretKeySpec(mac.doFinal(secret), "AES")
+        }.getOrNull()
+    }
+
     fun encryptGcm(key: SecretKey, plaintext: ByteArray, aad: ByteArray? = null): ByteArray {
         val iv = ByteArray(GCM_IV_BYTES)
         secureRandom.nextBytes(iv)

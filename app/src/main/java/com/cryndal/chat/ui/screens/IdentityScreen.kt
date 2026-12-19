@@ -1,10 +1,6 @@
 package com.cryndal.chat.ui.screens
 
-import android.content.Context
-import android.content.Intent
 import android.net.Uri
-import android.os.PowerManager
-import android.provider.Settings
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.PickVisualMediaRequest
 import androidx.activity.result.contract.ActivityResultContracts
@@ -74,6 +70,7 @@ import com.cryndal.chat.data.local.CallLogEntity
 import com.cryndal.chat.data.local.LocalNodeIdentity
 import com.cryndal.chat.data.local.ThemeMode
 import com.cryndal.chat.p2p.NodeStatus
+import com.cryndal.chat.service.OemBackgroundHelper
 import com.cryndal.chat.ui.components.CryptographicSigil
 import com.cryndal.chat.ui.components.PhoneNumberWithCountryField
 import com.cryndal.chat.ui.components.ProfileAvatarPicker
@@ -109,18 +106,14 @@ fun IdentityScreen(
     var showWipeConfirm by remember { mutableStateOf(false) }
     var showAdvanced by remember { mutableStateOf(false) }
 
-    fun checkIgnoringBattery(): Boolean {
-        val pm = context.getSystemService(Context.POWER_SERVICE) as? PowerManager
-        return runCatching {
-            pm?.isIgnoringBatteryOptimizations(context.packageName) == true
-        }.getOrDefault(false)
+    val oemGuidance = remember(context) { OemBackgroundHelper.getGuidance(context) }
+    var isBatteryUnrestricted by remember {
+        mutableStateOf(OemBackgroundHelper.isIgnoringBatteryOptimizations(context))
     }
-
-    var isBatteryUnrestricted by remember { mutableStateOf(checkIgnoringBattery()) }
     DisposableEffect(lifecycleOwner) {
         val observer = LifecycleEventObserver { _, event ->
             if (event == Lifecycle.Event.ON_RESUME) {
-                isBatteryUnrestricted = checkIgnoringBattery()
+                isBatteryUnrestricted = OemBackgroundHelper.isIgnoringBatteryOptimizations(context)
             }
         }
         lifecycleOwner.lifecycle.addObserver(observer)
@@ -306,42 +299,53 @@ fun IdentityScreen(
                                     Column(modifier = Modifier.weight(1f)) {
                                         Text(
                                             text = if (isBatteryUnrestricted) {
-                                                "Unrestricted Background Active"
+                                                "Unrestricted Battery Active (${oemGuidance.brandLabel})"
                                             } else {
-                                                "Fix Background Closing (Xiaomi / Oppo / Samsung)"
+                                                oemGuidance.title
                                             },
                                             style = MaterialTheme.typography.titleSmall
                                         )
                                         Text(
-                                            text = if (isBatteryUnrestricted) {
-                                                "Battery optimization is off so calls & messages keep running in background."
-                                            } else {
-                                                "Some phone firmware stops background apps. Set Cryndal Chat to 'No restrictions / Don't optimize' for reliable calls & alerts."
-                                            },
+                                            text = oemGuidance.instructions,
                                             style = MaterialTheme.typography.bodySmall,
                                             color = MaterialTheme.colorScheme.onSurfaceVariant
                                         )
+                                        Text(
+                                            text = "Note: Unlike WhatsApp/IMO (which use central push servers to wake force-closed apps), zero-server P2P needs Auto-Start + Lock in Recents to stay reachable after swiping away.",
+                                            style = MaterialTheme.typography.labelSmall,
+                                            color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.85f),
+                                            modifier = Modifier.padding(top = 4.dp)
+                                        )
                                     }
                                 }
-                                OutlinedButton(
-                                    onClick = {
-                                        val intent = Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS).apply {
-                                            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-                                        }
-                                        runCatching { context.startActivity(intent) }.onFailure {
-                                            val appSettings = Intent(
-                                                Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
-                                                Uri.fromParts("package", context.packageName, null)
-                                            ).apply { addFlags(Intent.FLAG_ACTIVITY_NEW_TASK) }
-                                            runCatching { context.startActivity(appSettings) }
-                                        }
-                                    },
-                                    modifier = Modifier
-                                        .fillMaxWidth()
-                                        .height(48.dp)
-                                        .testTag("battery_optimization_button")
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp)
                                 ) {
-                                    Text(if (isBatteryUnrestricted) "Battery Settings" else "Allow Unrestricted Background")
+                                    OutlinedButton(
+                                        onClick = { OemBackgroundHelper.requestIgnoreBatteryOptimization(context) },
+                                        modifier = Modifier
+                                            .weight(1f)
+                                            .height(48.dp)
+                                            .testTag("battery_optimization_button")
+                                    ) {
+                                        Text(
+                                            text = if (isBatteryUnrestricted) "Battery OK" else "Allow Battery",
+                                            maxLines = 1
+                                        )
+                                    }
+                                    OutlinedButton(
+                                        onClick = { OemBackgroundHelper.openAutoStartSettings(context) },
+                                        modifier = Modifier
+                                            .weight(1f)
+                                            .height(48.dp)
+                                            .testTag("oem_autostart_button")
+                                    ) {
+                                        Text(
+                                            text = if (oemGuidance.hasDedicatedAutoStart) "Auto-Start" else "App Settings",
+                                            maxLines = 1
+                                        )
+                                    }
                                 }
                             }
                         }
