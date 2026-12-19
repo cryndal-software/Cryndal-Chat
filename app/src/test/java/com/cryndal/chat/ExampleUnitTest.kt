@@ -120,6 +120,14 @@ class ExampleUnitTest {
             .putInt(xIp)
             .array()
 
+        assertTrue(StunClient.isBindingResponseHeader(resp, resp.size))
+        assertFalse(StunClient.isBindingResponseHeader(req, req.size))
+        assertFalse(StunClient.isBindingResponseHeader(byteArrayOf(0x56, 1, 2, 3), 4))
+        assertEquals(
+            txId.joinToString("") { "%02x".format(it.toInt() and 0xFF) },
+            StunClient.extractTxIdHex(resp, resp.size)
+        )
+
         val parsed = StunClient.parseBindingResponse(resp, resp.size, txId)
         assertNotNull(parsed)
         assertEquals("203.0.113.42", parsed!!.first)

@@ -50,6 +50,7 @@ import kotlinx.coroutines.delay
 @Composable
 fun CallScreen(
     callState: CallState,
+    peerAvatarB64: String = "",
     localAudioLevel: Float,
     remoteAudioLevel: Float,
     onAccept: () -> Unit,
@@ -105,20 +106,25 @@ fun CallScreen(
             horizontalAlignment = Alignment.CenterHorizontally,
             verticalArrangement = Arrangement.SpaceBetween
         ) {
-            E2eeStatusPill(label = "Direct P2P Voice · AES-256-GCM")
+            E2eeStatusPill(label = "Encrypted P2P Voice")
 
             Column(
                 horizontalAlignment = Alignment.CenterHorizontally,
                 verticalArrangement = Arrangement.spacedBy(16.dp)
             ) {
-                PeerAvatar(name = peerName, isOnline = true, size = 104.dp)
+                PeerAvatar(
+                    name = peerName,
+                    isOnline = true,
+                    avatarB64 = peerAvatarB64,
+                    size = 104.dp
+                )
                 Text(
                     text = peerName,
                     style = MaterialTheme.typography.headlineMedium
                 )
                 val statusLabel = when (callState) {
-                    is CallState.OutgoingRinging -> "Ringing direct P2P socket..."
-                    is CallState.IncomingRinging -> "Incoming encrypted voice call"
+                    is CallState.OutgoingRinging -> "Calling..."
+                    is CallState.IncomingRinging -> "Incoming voice call"
                     is CallState.Active -> "%02d:%02d · Encrypted Audio".format(
                         elapsedSeconds / 60,
                         elapsedSeconds % 60

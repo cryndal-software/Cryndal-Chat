@@ -10,9 +10,12 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.ime
+import androidx.compose.foundation.layout.navigationBars
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.safeDrawing
 import androidx.compose.foundation.layout.statusBars
+import androidx.compose.foundation.layout.union
 import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.ChatBubble
@@ -189,7 +192,18 @@ fun CryndalAppRoot(
             val useRail = maxWidth >= 680.dp && !isInDetailChat
 
             Scaffold(
-                snackbarHost = { SnackbarHost(snackbarHostState) },
+                snackbarHost = {
+                    SnackbarHost(
+                        hostState = snackbarHostState,
+                        modifier = if (isInDetailChat) {
+                            Modifier
+                                .windowInsetsPadding(WindowInsets.ime.union(WindowInsets.navigationBars))
+                                .padding(bottom = 72.dp)
+                        } else {
+                            Modifier
+                        }
+                    )
+                },
                 contentWindowInsets = if (isInDetailChat) WindowInsets.statusBars else WindowInsets.safeDrawing,
                 bottomBar = {
                     if (!useRail && !isInDetailChat) {
@@ -416,6 +430,16 @@ fun CryndalAppRoot(
             }
         }
 
+        val activeCallPeerId = when (val cs = callState) {
+            is CallState.OutgoingRinging -> cs.peerId
+            is CallState.IncomingRinging -> cs.peerId
+            is CallState.Active -> cs.peerId
+            CallState.Idle -> ""
+        }
+        val activeCallAvatar = remember(activeCallPeerId, peers) {
+            peers.firstOrNull { it.peerId == activeCallPeerId }?.avatarB64.orEmpty()
+        }
+
         AnimatedVisibility(
             visible = callState is CallState.OutgoingRinging ||
                 callState is CallState.Active ||
@@ -425,6 +449,7 @@ fun CryndalAppRoot(
         ) {
             CallScreen(
                 callState = callState,
+                peerAvatarB64 = activeCallAvatar,
                 localAudioLevel = localAudioLevel,
                 remoteAudioLevel = remoteAudioLevel,
                 onAccept = acceptWithMicCheck,

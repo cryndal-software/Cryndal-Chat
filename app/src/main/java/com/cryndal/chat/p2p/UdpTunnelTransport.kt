@@ -44,6 +44,9 @@ class UdpTunnelTransport(
     private val pendingPunchAcks = ConcurrentHashMap<String, CompletableDeferred<InetSocketAddress>>()
     private val receivedSeqs = ConcurrentHashMap<String, MutableSet<Int>>()
 
+    private val pendingStunResponses =
+        ConcurrentHashMap<String, Pair<ByteArray, CompletableDeferred<Pair<String, Int>?>>>()
+
     fun startAndDiscoverStun(): Pair<Int, StunEndpoint?> {
         stop()
         val sock = DatagramSocket(0)
@@ -56,14 +59,52 @@ class UdpTunnelTransport(
 
     fun rebindAndDiscoverStun(): Pair<Int, StunEndpoint?> = startAndDiscoverStun()
 
-    fun refreshStun(): StunEndpoint? {
+    /**
+     * Refreshes the public NAT mapping WITHOUT stopping or interrupting the live UDP receive loop,
+     * so incoming hole-punch probes, ACKs, and voice datagrams keep flowing during call setup.
+     */
+    suspend fun refreshStun(): StunEndpoint? {
         val sock = socket ?: return null
         if (sock.isClosed) return null
-        // Pause receive loop temporarily while reading STUN binding response cleanly
-        receiveJob?.cancel()
-        val stun = StunClient.discoverEndpoint(sock)
-        startReceiveLoop(sock)
-        return stun
+        if (receiveJob?.isActive != true) {
+            val stun = StunClient.discoverEndpoint(sock)
+            startReceiveLoop(sock)
+            return stun
+        }
+        val results = mutableListOf<Triple<String, Int, String>>()
+        for ((host, port) in StunClient.STUN_SERVERS) {
+            val addr = runCatching { InetAddress.getByName(host) }.getOrNull() ?: continue
+            val txId = StunClient.nextTransactionId()
+            val txKey = txId.joinToString("") { "%02x".format(it.toInt() and 0xFF) }
+            val deferred = CompletableDeferred<Pair<String, Int>?>()
+            pendingStunResponses[txKey] = txId to deferred
+            val req = StunClient.buildBindingRequest(txId)
+            val sent = sendRaw(req, InetSocketAddress(addr, port))
+            val mapped = if (sent) withTimeoutOrNull(1400L) { deferred.await() } else null
+            pendingStunResponses.remove(txKey)
+            if (mapped != null) {
+                results.add(Triple(mapped.first, mapped.second, "$host:$port"))
+                if (results.size >= 2) break
+            }
+        }
+        if (results.isEmpty()) return null
+        val primary = results.first()
+        val natType = if (results.size >= 2) {
+            val second = results[1]
+            if (primary.first == second.first && primary.second == second.second) {
+                NatType.CONE_OR_OPEN
+            } else {
+                NatType.SYMMETRIC
+            }
+        } else {
+            NatType.UNKNOWN
+        }
+        return StunEndpoint(
+            publicIp = primary.first,
+            publicPort = primary.second,
+            natType = natType,
+            stunServerUsed = primary.third
+        )
     }
 
     private fun startReceiveLoop(sock: DatagramSocket) {
@@ -82,6 +123,16 @@ class UdpTunnelTransport(
                 if (len <= 0) continue
                 val remoteAddr = InetSocketAddress(packet.address, packet.port)
                 val data = packet.data.copyOfRange(0, len)
+
+                if (StunClient.isBindingResponseHeader(data, len)) {
+                    val txKey = StunClient.extractTxIdHex(data, len)
+                    val entry = txKey?.let { pendingStunResponses.remove(it) }
+                    if (entry != null) {
+                        val parsed = StunClient.parseBindingResponse(data, len, entry.first)
+                        entry.second.complete(parsed)
+                    }
+                    continue
+                }
 
                 when (data[0]) {
                     TYPE_PUNCH -> {
@@ -237,6 +288,7 @@ class UdpTunnelTransport(
         socket = null
         pendingAcks.clear()
         pendingPunchAcks.clear()
+        pendingStunResponses.clear()
         receivedSeqs.clear()
     }
 }

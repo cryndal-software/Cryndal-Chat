@@ -75,6 +75,11 @@ class CryndalViewModel(application: Application) : AndroidViewModel(application)
 
     init {
         viewModelScope.launch {
+            repo.callFeedback.collect { msg ->
+                _events.tryEmit(msg)
+            }
+        }
+        viewModelScope.launch {
             repo.localIdentity.collect { identity ->
                 if (identity.isInitialized) {
                     repo.ensureKeysAndStartNode(identity)

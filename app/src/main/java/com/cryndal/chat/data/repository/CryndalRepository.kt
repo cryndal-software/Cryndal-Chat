@@ -16,6 +16,7 @@ import com.cryndal.chat.p2p.NodeStatus
 import com.cryndal.chat.p2p.OutgoingFilePayload
 import com.cryndal.chat.p2p.P2pNodeManager
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.SharedFlow
 import kotlinx.coroutines.flow.StateFlow
 
 class CryndalRepository(
@@ -34,6 +35,7 @@ class CryndalRepository(
     val discoveredPeers: StateFlow<List<DiscoveredPeer>> = p2pManager.discoveredPeers
     val connectedPeerIds: StateFlow<Set<String>> = p2pManager.connectedPeerIds
     val callState: StateFlow<CallState> = p2pManager.callState
+    val callFeedback: SharedFlow<String> = p2pManager.callFeedback
     val localAudioLevel: StateFlow<Float> = p2pManager.voiceEngine.localLevel
     val remoteAudioLevel: StateFlow<Float> = p2pManager.voiceEngine.remoteLevel
 

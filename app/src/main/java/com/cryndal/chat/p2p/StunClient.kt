@@ -26,7 +26,7 @@ data class StunEndpoint(
  */
 object StunClient {
 
-    private val STUN_SERVERS = listOf(
+    val STUN_SERVERS = listOf(
         "stun.l.google.com" to 19302,
         "stun1.l.google.com" to 19302,
         "stun.cloudflare.com" to 3478
@@ -39,6 +39,27 @@ object StunClient {
     private const val ATTR_XOR_MAPPED_ADDRESS: Short = 0x0020
 
     private val random = SecureRandom()
+
+    fun nextTransactionId(): ByteArray = ByteArray(12).also { random.nextBytes(it) }
+
+    fun isBindingResponseHeader(data: ByteArray, length: Int): Boolean {
+        if (length < 20) return false
+        val msgType = ((data[0].toInt() and 0xFF) shl 8) or (data[1].toInt() and 0xFF)
+        val cookie = ((data[4].toInt() and 0xFF) shl 24) or
+            ((data[5].toInt() and 0xFF) shl 16) or
+            ((data[6].toInt() and 0xFF) shl 8) or
+            (data[7].toInt() and 0xFF)
+        return msgType == (BINDING_RESPONSE.toInt() and 0xFFFF) && cookie == MAGIC_COOKIE
+    }
+
+    fun extractTxIdHex(data: ByteArray, length: Int): String? {
+        if (length < 20) return null
+        val sb = StringBuilder(24)
+        for (i in 8 until 20) {
+            sb.append("%02x".format(data[i].toInt() and 0xFF))
+        }
+        return sb.toString()
+    }
 
     /**
      * Discovers public IP:Port using a temporary or provided DatagramSocket.

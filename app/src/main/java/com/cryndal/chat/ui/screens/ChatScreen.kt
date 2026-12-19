@@ -18,17 +18,21 @@ import androidx.compose.foundation.layout.defaultMinSize
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
-import androidx.compose.foundation.layout.imePadding
-import androidx.compose.foundation.layout.navigationBarsPadding
+import androidx.compose.foundation.layout.ime
+import androidx.compose.foundation.layout.navigationBars
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.requiredSize
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.union
 import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.BasicTextField
+import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.automirrored.filled.Send
@@ -41,6 +45,8 @@ import androidx.compose.material.icons.filled.Description
 import androidx.compose.material.icons.filled.DoneAll
 import androidx.compose.material.icons.filled.Image
 import androidx.compose.material.icons.filled.Lock
+import androidx.compose.material.icons.filled.MoreVert
+import androidx.compose.material.icons.filled.Person
 import androidx.compose.material.icons.filled.Schedule
 import androidx.compose.material.icons.filled.VerifiedUser
 import androidx.compose.material3.CircularProgressIndicator
@@ -54,8 +60,6 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
-import androidx.compose.material3.TextField
-import androidx.compose.material3.TextFieldDefaults
 import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.runtime.Composable
@@ -69,11 +73,13 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.text.input.KeyboardCapitalization
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.core.content.ContextCompat
@@ -119,10 +125,13 @@ fun ChatScreen(
     var showVerifySheet by remember { mutableStateOf(false) }
     var showProfileSheet by remember { mutableStateOf(false) }
     var showAttachMenu by remember { mutableStateOf(false) }
+    var showOverflowMenu by remember { mutableStateOf(false) }
+    var didInitialScroll by remember { mutableStateOf(false) }
     val listState = rememberLazyListState()
 
     val canMeshHop = hasMeshNeighbors && (peer?.identityPublicKey?.isNotEmpty() == true)
     val canRelay = peer?.relayPubHex?.length == 64
+    val canCall = isOnline || canRelay || (peer?.phoneNumber?.isNotBlank() == true)
 
     val activePeerId = peer?.peerId
     LaunchedEffect(activePeerId) {
@@ -175,9 +184,16 @@ fun ChatScreen(
         }
     }
 
-    LaunchedEffect(messages.size) {
+    // Item 0 is the encryption header pill, so the newest message sits at index `messages.size`.
+    LaunchedEffect(activePeerId, messages.size) {
         if (messages.isNotEmpty()) {
-            listState.animateScrollToItem(messages.size - 1)
+            val targetIndex = messages.size
+            if (!didInitialScroll) {
+                didInitialScroll = true
+                listState.scrollToItem(targetIndex)
+            } else {
+                listState.animateScrollToItem(targetIndex)
+            }
         }
     }
 
@@ -204,6 +220,7 @@ fun ChatScreen(
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.spacedBy(10.dp),
                         modifier = Modifier
+                            .fillMaxWidth()
                             .clip(RoundedCornerShape(12.dp))
                             .clickable(enabled = peer != null) { showProfileSheet = true }
                             .padding(vertical = 4.dp, horizontal = 2.dp)
@@ -215,7 +232,7 @@ fun ChatScreen(
                             avatarB64 = peer?.avatarB64.orEmpty(),
                             size = 38.dp
                         )
-                        Column {
+                        Column(modifier = Modifier.weight(1f)) {
                             Text(
                                 text = peer?.displayName ?: "Friend",
                                 style = MaterialTheme.typography.titleMedium,
@@ -226,10 +243,13 @@ fun ChatScreen(
                                 text = when {
                                     isOnline -> "Online · ${friendlyTransportLabel(peer?.transportMode.orEmpty())}"
                                     canMeshHop -> "Nearby mesh ready"
-                                    canRelay -> "Messages deliver automatically"
-                                    else -> "Offline · Messages queue safely"
+                                    canRelay && relayConnected -> "Relay active"
+                                    canRelay -> "Auto-sends when online"
+                                    else -> "Offline · Queued safely"
                                 },
                                 style = MaterialTheme.typography.labelSmall,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
                                 color = if (isOnline || canMeshHop || canRelay) {
                                     MaterialTheme.colorScheme.primary
                                 } else {
@@ -256,25 +276,59 @@ fun ChatScreen(
                     }
                     IconButton(
                         onClick = launchVoiceCall,
-                        enabled = isOnline || canRelay,
+                        enabled = canCall,
                         modifier = Modifier.testTag("chat_call_button")
                     ) {
                         Icon(
                             imageVector = Icons.Filled.Call,
-                            contentDescription = "Start voice call"
+                            contentDescription = "Start voice call",
+                            tint = if (canCall) {
+                                MaterialTheme.colorScheme.onSurface
+                            } else {
+                                MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.4f)
+                            }
                         )
                     }
-                    IconButton(
-                        onClick = {
-                            onDeleteHistory()
-                            onBack()
-                        },
-                        modifier = Modifier.testTag("chat_delete_button")
-                    ) {
-                        Icon(
-                            imageVector = Icons.Filled.DeleteOutline,
-                            contentDescription = "Delete chat"
-                        )
+                    Box {
+                        IconButton(
+                            onClick = { showOverflowMenu = true },
+                            modifier = Modifier.testTag("chat_more_button")
+                        ) {
+                            Icon(
+                                imageVector = Icons.Filled.MoreVert,
+                                contentDescription = "More options"
+                            )
+                        }
+                        DropdownMenu(
+                            expanded = showOverflowMenu,
+                            onDismissRequest = { showOverflowMenu = false }
+                        ) {
+                            DropdownMenuItem(
+                                text = { Text("View profile") },
+                                leadingIcon = { Icon(Icons.Filled.Person, contentDescription = null) },
+                                enabled = peer != null,
+                                onClick = {
+                                    showOverflowMenu = false
+                                    showProfileSheet = true
+                                }
+                            )
+                            DropdownMenuItem(
+                                text = { Text("Delete chat", color = MaterialTheme.colorScheme.error) },
+                                leadingIcon = {
+                                    Icon(
+                                        Icons.Filled.DeleteOutline,
+                                        contentDescription = null,
+                                        tint = MaterialTheme.colorScheme.error
+                                    )
+                                },
+                                onClick = {
+                                    showOverflowMenu = false
+                                    onDeleteHistory()
+                                    onBack()
+                                },
+                                modifier = Modifier.testTag("chat_delete_button")
+                            )
+                        }
                     }
                 }
             )
@@ -284,8 +338,7 @@ fun ChatScreen(
             modifier = Modifier
                 .fillMaxSize()
                 .padding(innerPadding)
-                .navigationBarsPadding()
-                .imePadding(),
+                .windowInsetsPadding(WindowInsets.ime.union(WindowInsets.navigationBars)),
             contentAlignment = Alignment.TopCenter
         ) {
             Column(
@@ -468,31 +521,38 @@ fun ChatScreen(
                                 .weight(1f)
                                 .defaultMinSize(minHeight = 48.dp)
                         ) {
-                            TextField(
-                                value = draft,
-                                onValueChange = { draft = it },
-                                placeholder = {
+                            Box(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(horizontal = 16.dp, vertical = 12.dp),
+                                contentAlignment = Alignment.CenterStart
+                            ) {
+                                if (draft.isEmpty()) {
                                     Text(
-                                        text = if (isOnline) "Type a message..." else "Type a message (sends when online)...",
+                                        text = if (isOnline || (canRelay && relayConnected)) "Message..." else "Message (auto-sends)...",
+                                        style = MaterialTheme.typography.bodyLarge,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
                                         maxLines = 1,
                                         overflow = TextOverflow.Ellipsis
                                     )
-                                },
-                                minLines = 1,
-                                maxLines = 5,
-                                textStyle = MaterialTheme.typography.bodyLarge,
-                                colors = TextFieldDefaults.colors(
-                                    focusedContainerColor = Color.Transparent,
-                                    unfocusedContainerColor = Color.Transparent,
-                                    disabledContainerColor = Color.Transparent,
-                                    focusedIndicatorColor = Color.Transparent,
-                                    unfocusedIndicatorColor = Color.Transparent,
-                                    disabledIndicatorColor = Color.Transparent
-                                ),
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .testTag("chat_message_input")
-                            )
+                                }
+                                BasicTextField(
+                                    value = draft,
+                                    onValueChange = { draft = it },
+                                    minLines = 1,
+                                    maxLines = 5,
+                                    keyboardOptions = KeyboardOptions(
+                                        capitalization = KeyboardCapitalization.Sentences
+                                    ),
+                                    textStyle = MaterialTheme.typography.bodyLarge.copy(
+                                        color = MaterialTheme.colorScheme.onSurface
+                                    ),
+                                    cursorBrush = SolidColor(MaterialTheme.colorScheme.primary),
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .testTag("chat_message_input")
+                                )
+                            }
                         }
 
                         val canSend = draft.isNotBlank()

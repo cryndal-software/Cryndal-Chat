@@ -17,6 +17,8 @@ import com.cryndal.chat.crypto.CryndalCrypto
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.channels.BufferOverflow
+import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -43,6 +45,8 @@ class VoiceCallEngine(
     private val trackLock = Any()
 
     private var recordJob: Job? = null
+    private var playbackJob: Job? = null
+    private var playbackChannel: Channel<ByteArray>? = null
     private var audioTrack: AudioTrack? = null
     private var activeVoiceKey: SecretKey? = null
     private var audioFocusRequest: AudioFocusRequest? = null
@@ -100,6 +104,34 @@ class VoiceCallEngine(
         synchronized(trackLock) {
             audioTrack = track
             runCatching { track?.play() }
+        }
+
+        val rxChannel = Channel<ByteArray>(capacity = 8, onBufferOverflow = BufferOverflow.DROP_OLDEST)
+        playbackChannel = rxChannel
+        playbackJob = scope.launch(Dispatchers.IO) {
+            for (encryptedFrame in rxChannel) {
+                if (!running.get()) break
+                val key = activeVoiceKey ?: continue
+                runCatching {
+                    val plain = CryndalCrypto.decryptGcm(
+                        key = key,
+                        encryptedFrame = encryptedFrame,
+                        aad = "voice".toByteArray()
+                    )
+                    if (plain.size <= 8) return@runCatching
+                    val pcm = plain.copyOfRange(8, plain.size)
+                    _remoteLevel.value = computeRmsLevel(pcm)
+                    synchronized(trackLock) {
+                        val activeTrack = audioTrack ?: return@synchronized
+                        if (activeTrack.state == AudioTrack.STATE_INITIALIZED) {
+                            if (activeTrack.playState != AudioTrack.PLAYSTATE_PLAYING) {
+                                runCatching { activeTrack.play() }
+                            }
+                            activeTrack.write(pcm, 0, pcm.size, AudioTrack.WRITE_BLOCKING)
+                        }
+                    }
+                }
+            }
         }
 
         recordJob = scope.launch(Dispatchers.IO) {
@@ -226,26 +258,8 @@ class VoiceCallEngine(
 
     fun onEncryptedVoicePacketReceived(encryptedFrame: ByteArray) {
         if (!running.get()) return
-        val key = activeVoiceKey ?: return
-        runCatching {
-            val plain = CryndalCrypto.decryptGcm(
-                key = key,
-                encryptedFrame = encryptedFrame,
-                aad = "voice".toByteArray()
-            )
-            if (plain.size <= 8) return
-            val pcm = plain.copyOfRange(8, plain.size)
-            _remoteLevel.value = computeRmsLevel(pcm)
-            synchronized(trackLock) {
-                val track = audioTrack ?: return@synchronized
-                if (track.state == AudioTrack.STATE_INITIALIZED) {
-                    if (track.playState != AudioTrack.PLAYSTATE_PLAYING) {
-                        runCatching { track.play() }
-                    }
-                    track.write(pcm, 0, pcm.size, AudioTrack.WRITE_BLOCKING)
-                }
-            }
-        }
+        // Non-blocking enqueue so UDP/TCP receive loops never stall on AudioTrack.write
+        playbackChannel?.trySend(encryptedFrame)
     }
 
     fun setMuted(isMuted: Boolean) {
@@ -261,6 +275,10 @@ class VoiceCallEngine(
         running.set(false)
         recordJob?.cancel()
         recordJob = null
+        playbackChannel?.close()
+        playbackChannel = null
+        playbackJob?.cancel()
+        playbackJob = null
         synchronized(trackLock) {
             runCatching {
                 audioTrack?.pause()
