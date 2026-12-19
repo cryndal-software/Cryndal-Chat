@@ -21,7 +21,7 @@
     <string name="connect_direct_cta">Add Friend by Phone</string>
     <string name="mic_permission_rationale">Microphone access is needed to record encrypted voice notes.</string>
     <string name="about_brand_name">Cryndal Software</string>
-    <string name="about_developed_by">Cryndal Chat developed by Cryndal Software</string>
+    <string name="about_developed_by">by Cryndal Software</string>
     <string name="about_source_repo">cryndal-software/Cryndal-Chat-experimental</string>
     <string name="about_source_url">https://github.com/cryndal-software/Cryndal-Chat-experimental</string>
     <string name="about_bug_report_email">report.cryndal@gmail.com</string>

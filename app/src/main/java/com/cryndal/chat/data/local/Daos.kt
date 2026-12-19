@@ -17,6 +17,9 @@ interface PeerDao {
     @Query("SELECT * FROM peers WHERE peerId = :peerId LIMIT 1")
     suspend fun getPeer(peerId: String): PeerEntity?
 
+    @Query("SELECT * FROM peers ORDER BY lastMessageTime DESC")
+    suspend fun getAllPeersSnapshot(): List<PeerEntity>
+
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun upsertPeer(peer: PeerEntity)
 
@@ -58,6 +61,9 @@ interface MessageDao {
 
     @Query("SELECT * FROM messages WHERE isOutgoing = 1 AND (type = 'TEXT' OR type = 'VOICE_NOTE') AND isDeleted = 0 AND deliveryStatus = 'QUEUED' ORDER BY timestamp ASC")
     suspend fun getAllQueuedMessages(): List<MessageEntity>
+
+    @Query("SELECT * FROM messages ORDER BY timestamp ASC")
+    suspend fun getAllMessagesSnapshot(): List<MessageEntity>
 
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun upsertMessage(message: MessageEntity)

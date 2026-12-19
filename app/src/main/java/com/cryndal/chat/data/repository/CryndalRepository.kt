@@ -1,5 +1,9 @@
 package com.cryndal.chat.data.repository
 
+import android.content.Context
+import android.net.Uri
+import com.cryndal.chat.data.backup.BackupSummary
+import com.cryndal.chat.data.backup.CryndalBackupManager
 import com.cryndal.chat.data.local.LocalNodeIdentity
 import com.cryndal.chat.data.local.MessageDao
 import com.cryndal.chat.data.local.MessageEntity
@@ -157,6 +161,38 @@ class CryndalRepository(
     suspend fun deletePeerHistory(peerId: String) {
         messageDao.deleteMessagesForPeer(peerId)
         peerDao.deletePeer(peerId)
+    }
+
+    suspend fun exportEncryptedBackup(
+        context: Context,
+        targetUri: Uri,
+        identity: LocalNodeIdentity,
+        password: String
+    ): Result<BackupSummary> {
+        val manager = CryndalBackupManager(context.applicationContext, preferences, peerDao, messageDao)
+        return manager.exportEncryptedBackup(targetUri, identity, password)
+    }
+
+    suspend fun importEncryptedBackup(
+        context: Context,
+        sourceUri: Uri,
+        password: String
+    ): Result<BackupSummary> {
+        val manager = CryndalBackupManager(context.applicationContext, preferences, peerDao, messageDao)
+        val result = manager.importEncryptedBackup(sourceUri, password)
+        return result.map { (restoredIdentity, summary) ->
+            p2pManager.shutdown()
+            val fresh = preferences.ensureKeyPairAndNodeId()
+            p2pManager.startNode(fresh.copy(
+                nodeId = restoredIdentity.nodeId,
+                displayName = restoredIdentity.displayName,
+                phoneNumber = restoredIdentity.phoneNumber,
+                countryDialCode = restoredIdentity.countryDialCode,
+                bio = restoredIdentity.bio,
+                avatarB64 = restoredIdentity.avatarB64
+            ))
+            summary
+        }
     }
 
     suspend fun wipeAllLocalData() {

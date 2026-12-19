@@ -3,6 +3,7 @@ package com.cryndal.chat.ui
 import android.net.Uri
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
+import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.fillMaxHeight
@@ -103,6 +104,7 @@ fun CryndalAppRoot(
     val playingVoiceMsgId by viewModel.playingVoiceMsgId.collectAsStateWithLifecycle()
     val isRecordingVoice by viewModel.isRecordingVoice.collectAsStateWithLifecycle()
     val isConnecting by viewModel.isConnecting.collectAsStateWithLifecycle()
+    val isBackupBusy by viewModel.isBackupBusy.collectAsStateWithLifecycle()
     val updateState by viewModel.updateState.collectAsStateWithLifecycle()
 
     val lifecycleOwner = LocalLifecycleOwner.current
@@ -182,34 +184,41 @@ fun CryndalAppRoot(
                         }
                     )
                 },
-                contentWindowInsets = if (isInDetailChat) WindowInsets.statusBars else WindowInsets.safeDrawing,
+                contentWindowInsets = if (isInDetailChat) WindowInsets(0, 0, 0, 0) else WindowInsets.safeDrawing,
                 bottomBar = {
                     if (!useRail && !isInDetailChat) {
-                        NavigationBar(
-                            containerColor = MaterialTheme.colorScheme.surface
-                        ) {
-                            tabs.forEach { tab ->
-                                val selected = currentDestination?.hierarchy?.any { it.route == tab.route } == true
-                                NavigationBarItem(
-                                    selected = selected,
-                                    onClick = {
-                                        navController.navigate(tab.route) {
-                                            popUpTo(navController.graph.findStartDestination().id) {
-                                                saveState = true
+                        Column {
+                            androidx.compose.material3.HorizontalDivider(
+                                thickness = 0.5.dp,
+                                color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.7f)
+                            )
+                            NavigationBar(
+                                containerColor = MaterialTheme.colorScheme.surface,
+                                tonalElevation = 0.dp
+                            ) {
+                                tabs.forEach { tab ->
+                                    val selected = currentDestination?.hierarchy?.any { it.route == tab.route } == true
+                                    NavigationBarItem(
+                                        selected = selected,
+                                        onClick = {
+                                            navController.navigate(tab.route) {
+                                                popUpTo(navController.graph.findStartDestination().id) {
+                                                    saveState = true
+                                                }
+                                                launchSingleTop = true
+                                                restoreState = true
                                             }
-                                            launchSingleTop = true
-                                            restoreState = true
-                                        }
-                                    },
-                                    icon = {
-                                        Icon(
-                                            imageVector = if (selected) tab.selectedIcon else tab.unselectedIcon,
-                                            contentDescription = stringResource(tab.labelRes)
-                                        )
-                                    },
-                                    label = { Text(stringResource(tab.labelRes)) },
-                                    modifier = Modifier.testTag(tab.tag)
-                                )
+                                        },
+                                        icon = {
+                                            Icon(
+                                                imageVector = if (selected) tab.selectedIcon else tab.unselectedIcon,
+                                                contentDescription = stringResource(tab.labelRes)
+                                            )
+                                        },
+                                        label = { Text(stringResource(tab.labelRes)) },
+                                        modifier = Modifier.testTag(tab.tag)
+                                    )
+                                }
                             }
                         }
                     }
@@ -320,7 +329,10 @@ fun CryndalAppRoot(
                                 peerCount = peers.size,
                                 sharedFilesCount = vaultFiles.size,
                                 shareableToken = viewModel.buildShareableNodeToken(),
+                                isBackupBusy = isBackupBusy,
                                 updateState = updateState,
+                                onExportBackup = { uri, password -> viewModel.exportEncryptedBackup(context, uri, password) },
+                                onImportBackup = { uri, password -> viewModel.importEncryptedBackup(context, uri, password) },
                                 onCompressAvatar = { uri -> viewModel.compressAvatarFromUri(context, uri) },
                                 onSaveProfile = { name, bio, avatar -> viewModel.updateProfile(name, bio, avatar) },
                                 onUpdatePhone = { phone, dialCode -> viewModel.updatePhoneNumber(phone, dialCode) },
@@ -363,6 +375,9 @@ fun CryndalAppRoot(
                             ChatScreen(
                                 peer = peer,
                                 messages = messages,
+                                localIdentity = currentIdentity,
+                                allPeers = peers,
+                                myShareableToken = viewModel.buildShareableNodeToken(),
                                 isOnline = isOnline,
                                 isPeerTyping = isPeerTyping,
                                 isRecordingVoice = isRecordingVoice,

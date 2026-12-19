@@ -43,8 +43,11 @@ import androidx.compose.material.icons.filled.Dns
 import androidx.compose.material.icons.filled.Edit
 import androidx.compose.material.icons.filled.ExpandLess
 import androidx.compose.material.icons.filled.ExpandMore
+import androidx.compose.material.icons.filled.FileDownload
+import androidx.compose.material.icons.filled.FileUpload
 import androidx.compose.material.icons.filled.Info
 import androidx.compose.material.icons.filled.Key
+import androidx.compose.material.icons.filled.Lock
 import androidx.compose.material.icons.filled.NotificationsActive
 import androidx.compose.material.icons.filled.OpenInNew
 import androidx.compose.material.icons.filled.Phone
@@ -55,6 +58,8 @@ import androidx.compose.material.icons.filled.Share
 import androidx.compose.material.icons.filled.Storage
 import androidx.compose.material.icons.filled.SystemUpdate
 import androidx.compose.material.icons.filled.Timer
+import androidx.compose.material.icons.filled.Visibility
+import androidx.compose.material.icons.filled.VisibilityOff
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
@@ -87,8 +92,13 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.PasswordVisualTransformation
+import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
@@ -116,7 +126,10 @@ fun IdentityScreen(
     peerCount: Int = 0,
     sharedFilesCount: Int = 0,
     shareableToken: String? = null,
+    isBackupBusy: Boolean = false,
     updateState: AppUpdateState = AppUpdateState.Idle,
+    onExportBackup: (Uri, String) -> Unit = { _, _ -> },
+    onImportBackup: (Uri, String) -> Unit = { _, _ -> },
     onCompressAvatar: (Uri) -> String,
     onSaveProfile: (displayName: String, bio: String, avatarB64: String) -> Unit,
     onUpdatePhone: (phone: String, dialCode: String) -> Unit,
@@ -157,7 +170,21 @@ fun IdentityScreen(
     var showWipeConfirm by remember { mutableStateOf(false) }
     var showPrivacyPolicy by remember { mutableStateOf(false) }
     var showAdvanced by remember { mutableStateOf(false) }
+    var pendingExportUri by remember { mutableStateOf<Uri?>(null) }
+    var pendingImportUri by remember { mutableStateOf<Uri?>(null) }
     var displayedCacheBytes by remember(cacheSizeBytes) { mutableLongStateOf(cacheSizeBytes) }
+
+    val exportBackupLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.CreateDocument("application/octet-stream")
+    ) { uri ->
+        if (uri != null) pendingExportUri = uri
+    }
+
+    val importBackupLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.OpenDocument()
+    ) { uri ->
+        if (uri != null) pendingImportUri = uri
+    }
 
     val defaultSourceUrl = stringResource(R.string.about_source_url)
     val bugReportEmail = stringResource(R.string.about_bug_report_email)
@@ -733,6 +760,83 @@ fun IdentityScreen(
                 }
             }
 
+            // Encrypted Local Backup & Restore Card
+            item {
+                Surface(
+                    shape = RoundedCornerShape(20.dp),
+                    color = MaterialTheme.colorScheme.surfaceContainerLow,
+                    border = BorderStroke(0.5.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.75f))
+                ) {
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(16.dp),
+                        verticalArrangement = Arrangement.spacedBy(12.dp)
+                    ) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(10.dp)
+                        ) {
+                            Icon(
+                                imageVector = Icons.Filled.Lock,
+                                contentDescription = null,
+                                tint = MaterialTheme.colorScheme.primary
+                            )
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text("Encrypted Local Backup", style = MaterialTheme.typography.titleMedium)
+                                Text(
+                                    text = "AES-256-GCM backup of profile, photo, number, keys, friends, chats & media",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                            }
+                        }
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(10.dp)
+                        ) {
+                            Button(
+                                onClick = {
+                                    val stamp = SimpleDateFormat("yyyyMMdd_HHmm", Locale.US).format(Date())
+                                    exportBackupLauncher.launch("cryndal_backup_$stamp.cryndalbak")
+                                },
+                                enabled = !isBackupBusy,
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .height(48.dp)
+                                    .testTag("backup_export_button")
+                            ) {
+                                if (isBackupBusy) {
+                                    CircularProgressIndicator(
+                                        modifier = Modifier.size(16.dp),
+                                        strokeWidth = 2.dp,
+                                        color = MaterialTheme.colorScheme.onPrimary
+                                    )
+                                } else {
+                                    Icon(Icons.Filled.FileUpload, contentDescription = null, modifier = Modifier.size(18.dp))
+                                }
+                                Spacer(Modifier.size(6.dp))
+                                Text("Backup", maxLines = 1)
+                            }
+                            OutlinedButton(
+                                onClick = {
+                                    importBackupLauncher.launch(arrayOf("*/*"))
+                                },
+                                enabled = !isBackupBusy,
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .height(48.dp)
+                                    .testTag("backup_restore_button")
+                            ) {
+                                Icon(Icons.Filled.FileDownload, contentDescription = null, modifier = Modifier.size(18.dp))
+                                Spacer(Modifier.size(6.dp))
+                                Text("Restore", maxLines = 1)
+                            }
+                        }
+                    }
+                }
+            }
+
             // Storage & Updates Card
             item {
                 Surface(
@@ -941,32 +1045,38 @@ fun IdentityScreen(
                     ) {
                         Row(
                             verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(10.dp)
+                            horizontalArrangement = Arrangement.spacedBy(12.dp)
                         ) {
                             Icon(
                                 imageVector = Icons.Filled.Info,
                                 contentDescription = null,
-                                tint = MaterialTheme.colorScheme.primary
+                                tint = MaterialTheme.colorScheme.primary,
+                                modifier = Modifier.size(22.dp)
                             )
                             Column(modifier = Modifier.weight(1f)) {
                                 Text(
-                                    text = stringResource(R.string.about_brand_name),
+                                    text = stringResource(R.string.app_name),
                                     style = MaterialTheme.typography.titleMedium,
                                     fontWeight = FontWeight.SemiBold
                                 )
                                 Text(
-                                    text = "Cryndal Chat v${BuildConfig.VERSION_NAME} · ${BuildConfig.APPLICATION_ID}",
-                                    style = MaterialTheme.typography.bodySmall,
+                                    text = stringResource(R.string.about_developed_by),
+                                    style = MaterialTheme.typography.labelSmall,
                                     color = MaterialTheme.colorScheme.onSurfaceVariant
                                 )
                             }
+                            Surface(
+                                shape = RoundedCornerShape(50),
+                                color = MaterialTheme.colorScheme.surfaceContainerHigh
+                            ) {
+                                Text(
+                                    text = "v${BuildConfig.VERSION_NAME}",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp)
+                                )
+                            }
                         }
-                        Text(
-                            text = stringResource(R.string.about_developed_by),
-                            style = MaterialTheme.typography.bodyMedium,
-                            fontWeight = FontWeight.Medium,
-                            color = MaterialTheme.colorScheme.onSurface
-                        )
                         Text(
                             text = "Open-source, zero-server, end-to-end encrypted messenger powered by ECDH (P-256), HKDF-SHA256, AES-256-GCM, BIP-340 Schnorr, and decentralized Nostr relays. Zero ads, zero trackers, zero central database.",
                             style = MaterialTheme.typography.bodySmall,
@@ -1439,9 +1549,9 @@ fun IdentityScreen(
                     verticalArrangement = Arrangement.spacedBy(10.dp)
                 ) {
                     Text(
-                        text = stringResource(R.string.about_developed_by),
-                        style = MaterialTheme.typography.titleSmall,
-                        fontWeight = FontWeight.SemiBold
+                        text = "${stringResource(R.string.app_name)} · ${stringResource(R.string.about_developed_by)}",
+                        style = MaterialTheme.typography.labelLarge,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
                     PrivacySection(
                         title = "1. Zero Central Servers & Zero Tracking",
@@ -1577,6 +1687,121 @@ fun IdentityScreen(
                     onClick = { showIdentityCard = false },
                     modifier = Modifier.testTag("close_identity_card_button")
                 ) { Text("Close") }
+            }
+        )
+    }
+
+    pendingExportUri?.let { targetUri ->
+        var pass by remember { mutableStateOf("") }
+        var confirm by remember { mutableStateOf("") }
+        var showPass by remember { mutableStateOf(false) }
+        val mismatch = confirm.isNotEmpty() && pass != confirm
+        val valid = pass.length >= 4 && pass == confirm
+        AlertDialog(
+            onDismissRequest = { pendingExportUri = null },
+            title = { Text("Encrypt Backup File") },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    Text(
+                        text = "Choose a strong password to encrypt your entire Cryndal backup. Keep it safe — without it the backup cannot be opened.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                    OutlinedTextField(
+                        value = pass,
+                        onValueChange = { pass = it },
+                        singleLine = true,
+                        label = { Text("Backup Password") },
+                        visualTransformation = if (showPass) VisualTransformation.None else PasswordVisualTransformation(),
+                        trailingIcon = {
+                            IconButton(onClick = { showPass = !showPass }) {
+                                Icon(
+                                    imageVector = if (showPass) Icons.Filled.VisibilityOff else Icons.Filled.Visibility,
+                                    contentDescription = if (showPass) "Hide password" else "Show password"
+                                )
+                            }
+                        },
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .testTag("backup_password_input")
+                    )
+                    OutlinedTextField(
+                        value = confirm,
+                        onValueChange = { confirm = it },
+                        singleLine = true,
+                        label = { Text("Confirm Password") },
+                        isError = mismatch,
+                        supportingText = if (mismatch) {
+                            { Text("Passwords do not match") }
+                        } else null,
+                        visualTransformation = if (showPass) VisualTransformation.None else PasswordVisualTransformation(),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .testTag("backup_password_confirm_input")
+                    )
+                }
+            },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        pendingExportUri = null
+                        onExportBackup(targetUri, pass)
+                    },
+                    enabled = valid,
+                    modifier = Modifier.testTag("confirm_backup_export_button")
+                ) { Text("Save Backup") }
+            },
+            dismissButton = {
+                TextButton(onClick = { pendingExportUri = null }) { Text("Cancel") }
+            }
+        )
+    }
+
+    pendingImportUri?.let { sourceUri ->
+        var pass by remember { mutableStateOf("") }
+        var showPass by remember { mutableStateOf(false) }
+        AlertDialog(
+            onDismissRequest = { pendingImportUri = null },
+            title = { Text("Restore Encrypted Backup") },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    Text(
+                        text = "Enter the password used when this backup was created. This replaces current local profile, friends, and chats.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                    OutlinedTextField(
+                        value = pass,
+                        onValueChange = { pass = it },
+                        singleLine = true,
+                        label = { Text("Backup Password") },
+                        visualTransformation = if (showPass) VisualTransformation.None else PasswordVisualTransformation(),
+                        trailingIcon = {
+                            IconButton(onClick = { showPass = !showPass }) {
+                                Icon(
+                                    imageVector = if (showPass) Icons.Filled.VisibilityOff else Icons.Filled.Visibility,
+                                    contentDescription = if (showPass) "Hide password" else "Show password"
+                                )
+                            }
+                        },
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .testTag("restore_password_input")
+                    )
+                }
+            },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        pendingImportUri = null
+                        onImportBackup(sourceUri, pass)
+                    },
+                    enabled = pass.isNotEmpty(),
+                    modifier = Modifier.testTag("confirm_backup_restore_button")
+                ) { Text("Restore") }
+            },
+            dismissButton = {
+                TextButton(onClick = { pendingImportUri = null }) { Text("Cancel") }
             }
         )
     }

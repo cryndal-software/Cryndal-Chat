@@ -67,4 +67,4 @@ Release builds enable **R8 code minification**, **resource shrinking**, and **PN
 - **No ads, trackers, or analytics.**
 - **Contact:** For bug reports or privacy questions, email **report.cryndal@gmail.com**.
 
-Cryndal Chat developed by **Cryndal Software**.
+**Cryndal Chat** — by Cryndal Software.

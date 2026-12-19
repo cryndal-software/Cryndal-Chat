@@ -63,6 +63,9 @@ class CryndalViewModel(application: Application) : AndroidViewModel(application)
     private val _isConnecting = MutableStateFlow(false)
     val isConnecting: StateFlow<Boolean> = _isConnecting.asStateFlow()
 
+    private val _isBackupBusy = MutableStateFlow(false)
+    val isBackupBusy: StateFlow<Boolean> = _isBackupBusy.asStateFlow()
+
     private val _events = MutableSharedFlow<String>(extraBufferCapacity = 8)
     val events = _events.asSharedFlow()
 
@@ -478,13 +481,53 @@ class CryndalViewModel(application: Application) : AndroidViewModel(application)
     }
 
     fun sendPickedFile(context: Context, peerId: String, uri: Uri) {
+        if (!connectedPeerIds.value.contains(peerId)) {
+            _events.tryEmit("Direct connection needed for photos/files. Tap Sync or connect on same Wi-Fi/Bluetooth.")
+            return
+        }
         val payload = resolveFilePayload(context, uri)
         if (payload == null) {
             _events.tryEmit("Could not read selected file")
             return
         }
         repo.sendFile(peerId, payload)
-        _events.tryEmit("Encrypting & streaming ${payload.displayName}...")
+        _events.tryEmit("Encrypting & sending ${payload.displayName}...")
+    }
+
+    fun exportEncryptedBackup(context: Context, targetUri: Uri, password: String) {
+        val identity = localIdentity.value
+        if (identity == null || !identity.isInitialized) {
+            _events.tryEmit("Profile not ready yet")
+            return
+        }
+        if (_isBackupBusy.value) return
+        _isBackupBusy.value = true
+        viewModelScope.launch {
+            repo.exportEncryptedBackup(context, targetUri, identity, password)
+                .onSuccess { summary ->
+                    val kb = (summary.sizeBytes / 1024L).coerceAtLeast(1L)
+                    _events.tryEmit("Encrypted backup saved (${summary.peerCount} friends, ${summary.messageCount} msgs, ${summary.mediaCount} media, ${kb} KB)")
+                }
+                .onFailure { err ->
+                    _events.tryEmit(err.localizedMessage ?: "Backup failed")
+                }
+            _isBackupBusy.value = false
+        }
+    }
+
+    fun importEncryptedBackup(context: Context, sourceUri: Uri, password: String) {
+        if (_isBackupBusy.value) return
+        _isBackupBusy.value = true
+        viewModelScope.launch {
+            repo.importEncryptedBackup(context, sourceUri, password)
+                .onSuccess { summary ->
+                    _events.tryEmit("Restored ${summary.peerCount} friends, ${summary.messageCount} messages & ${summary.mediaCount} media files")
+                }
+                .onFailure { err ->
+                    _events.tryEmit(err.localizedMessage ?: "Restore failed — check password")
+                }
+            _isBackupBusy.value = false
+        }
     }
 
     fun startVoiceNoteRecording() {

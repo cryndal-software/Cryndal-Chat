@@ -270,6 +270,34 @@ class NodePreferences(private val context: Context) {
         }
     }
 
+    suspend fun restoreFromBackup(identity: LocalNodeIdentity) {
+        context.cryndalDataStore.edit { prefs ->
+            prefs[Keys.NODE_ID] = identity.nodeId
+            prefs[Keys.DISPLAY_NAME] = identity.displayName
+            prefs[Keys.PHONE_NUMBER] = identity.phoneNumber
+            prefs[Keys.COUNTRY_DIAL_CODE] = identity.countryDialCode.ifBlank { "+880" }
+            prefs[Keys.BIO] = identity.bio
+            prefs[Keys.AVATAR_B64] = identity.avatarB64
+            prefs[Keys.PUBLIC_KEY] = identity.publicKeyB64
+            prefs[Keys.PRIVATE_KEY] = identity.privateKeyB64
+            prefs[Keys.INITIALIZED] = true
+            prefs[Keys.AUTO_DISCOVERY] = identity.autoDiscovery
+            prefs[Keys.WAN_RENDEZVOUS] = identity.wanRendezvousEnabled
+            prefs[Keys.OFFLINE_MESH] = identity.offlineMeshEnabled
+            prefs[Keys.NOTIFICATIONS] = identity.notificationsEnabled
+            prefs[Keys.BACKGROUND_SERVICE] = identity.backgroundServiceEnabled
+            prefs[Keys.THEME_MODE] = identity.themeMode.name
+            prefs[Keys.UPDATE_SOURCE] = identity.updateSource
+            prefs[Keys.CUSTOM_RELAYS] = identity.customRelays
+            prefs[Keys.NTFY_ENABLED] = identity.ntfyEnabled
+            prefs[Keys.NTFY_SERVER_URL] = identity.ntfyServerUrl.ifBlank { "https://ntfy.sh" }
+            prefs[Keys.NTFY_TOPIC] = identity.ntfyTopic.ifBlank { generateRandomNtfyTopic() }
+            prefs[Keys.SEND_READ_RECEIPTS] = identity.sendReadReceipts
+            prefs[Keys.SEND_TYPING_INDICATORS] = identity.sendTypingIndicators
+            prefs[Keys.DEFAULT_DISAPPEAR_MS] = identity.defaultDisappearMs
+        }
+    }
+
     suspend fun clearAll() {
         context.cryndalDataStore.edit { it.clear() }
     }

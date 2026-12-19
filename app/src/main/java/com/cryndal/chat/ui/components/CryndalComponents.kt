@@ -130,10 +130,10 @@ fun PeerAvatar(
                 .clip(CircleShape)
                 .background(
                     Brush.linearGradient(
-                        listOf(primary.copy(alpha = 0.28f), secondary.copy(alpha = 0.34f))
+                        listOf(primary.copy(alpha = 0.22f), secondary.copy(alpha = 0.26f))
                     )
                 )
-                .border(1.5.dp, primary.copy(alpha = 0.6f), CircleShape),
+                .border(1.dp, primary.copy(alpha = 0.35f), CircleShape),
             contentAlignment = Alignment.Center
         ) {
             if (decodedBitmap != null) {
