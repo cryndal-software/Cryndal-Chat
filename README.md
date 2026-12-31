@@ -67,4 +67,12 @@ Release builds enable **R8 code minification**, **resource shrinking**, and **PN
 - **No ads, trackers, or analytics.**
 - **Contact:** For bug reports or privacy questions, email **report.cryndal@gmail.com**.
 
+---
+
+## License
+
+Cryndal Chat source code is licensed under the Mozilla Public License 2.0 (MPL-2.0). See [LICENSE](LICENSE) for the full license text.
+
+Cryndal Software trademarks, logos, icons and brand assets are not covered by the source code license. See the [Cryndal brand repository](https://github.com/cryndal-software/brand) for the brand guidelines and trademark policy.
+
 **Cryndal Chat** — by Cryndal Software.
